@@ -8,6 +8,7 @@ export interface OpenDatabaseOptions {
 }
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
+const BUSY_RETRY_INTERVAL_MS = 10;
 
 /**
  * Abre um banco SQLite com a configuração exigida pelo motor (ADR 0001).
@@ -18,13 +19,16 @@ const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
  * Quem chama é dono da conexão e deve fechá-la. Se a configuração falhar, ela é fechada aqui.
  */
 export function openDatabase(path: string, options: OpenDatabaseOptions = {}): SqliteDatabase {
-  // `timeout` é o `busy_timeout` da conexão e já vale para os pragmas abaixo.
-  const db = new Database(path, { timeout: options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS });
+  const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+  // `timeout` é o `busy_timeout` da conexão.
+  const db = new Database(path, { timeout: busyTimeoutMs });
 
   try {
-    if (!db.memory) enableWal(db);
+    if (!db.memory) enableWal(db, busyTimeoutMs);
     db.pragma('synchronous = FULL');
     db.pragma('foreign_keys = ON');
+    // Sem isto, um `INSERT OR REPLACE` apaga a linha antiga sem disparar os triggers de DELETE.
+    db.pragma('recursive_triggers = ON');
     return db;
   } catch (error) {
     db.close();
@@ -32,10 +36,37 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): S
   }
 }
 
-/** Se não consegue ativar o WAL, o SQLite pode só devolver o modo atual, sem lançar erro. */
-function enableWal(db: SqliteDatabase): void {
-  const mode = db.pragma('journal_mode = WAL', { simple: true });
+/**
+ * Ativa o WAL, tentando de novo por até `busyTimeoutMs` se outra conexão estiver escrevendo.
+ *
+ * O `busy_timeout` não basta: para converter o banco, o SQLite promove uma leitura a escrita e, nesse caso,
+ * falha na hora com `SQLITE_BUSY`. Acontece quando vários processos abrem um banco novo ao mesmo tempo.
+ */
+function enableWal(db: SqliteDatabase, busyTimeoutMs: number): void {
+  const mode = retryWhileBusy(busyTimeoutMs, () => db.pragma('journal_mode = WAL', { simple: true }));
+  // Se não consegue ativar o WAL, o SQLite pode só devolver o modo atual, sem lançar erro.
   if (mode !== 'wal') {
     throw new Error(`Não foi possível ativar o modo WAL em "${db.name}": journal_mode = ${String(mode)}`);
   }
+}
+
+function retryWhileBusy<T>(timeoutMs: number, operation: () => T): T {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    try {
+      return operation();
+    } catch (error) {
+      if (!isBusy(error) || performance.now() >= deadline) throw error;
+      sleepSync(BUSY_RETRY_INTERVAL_MS);
+    }
+  }
+}
+
+function isBusy(error: unknown): boolean {
+  return error instanceof Database.SqliteError && error.code === 'SQLITE_BUSY';
+}
+
+/** Pausa a thread, como o próprio `busy_timeout` faz: `openDatabase` é síncrono. */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }

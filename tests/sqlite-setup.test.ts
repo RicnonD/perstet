@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase, type SqliteDatabase } from '../src/store/database.js';
+import { holdWriteLock } from './support/lock-holder.js';
 
 const SYNCHRONOUS_FULL = 2;
 
@@ -111,6 +112,41 @@ describe('openDatabase em arquivo', () => {
     expect(() => openDatabase(file, { busyTimeoutMs: 0 })).toThrow(
       expect.objectContaining({ code: 'SQLITE_BUSY' }),
     );
+  });
+
+  // Com a escrita reservada por outra conexão, o SQLite recusa a conversão para WAL na hora, sem respeitar o
+  // busy_timeout. Um BEGIN EXCLUSIVE não reproduz o caso: nele, o busy_timeout funciona.
+  it('espera outra conexão liberar a escrita para ativar o WAL', async () => {
+    const holder = await holdWriteLock(file);
+    const pragma = Database.prototype.pragma;
+    let refusals = 0;
+    vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (this: SqliteDatabase, ...args) {
+      try {
+        return pragma.apply(this, args);
+      } catch (error) {
+        // O lock só é solto depois da primeira recusa, então o teste não depende de tempo.
+        refusals++;
+        holder.release();
+        throw error;
+      }
+    });
+
+    try {
+      const db = track(openDatabase(file));
+
+      expect(readPragma(db, 'journal_mode')).toBe('wal');
+      expect(refusals).toBeGreaterThan(0);
+    } finally {
+      await holder.stop();
+    }
+  });
+
+  it('desiste de ativar o WAL quando o busyTimeoutMs vence', () => {
+    track(new Database(file)).exec('BEGIN IMMEDIATE');
+    const startedAt = performance.now();
+
+    expect(() => openDatabase(file, { busyTimeoutMs: 50 })).toThrow(expect.objectContaining({ code: 'SQLITE_BUSY' }));
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(50);
   });
 
   it('falha explicitamente quando o SQLite não ativa o WAL', () => {

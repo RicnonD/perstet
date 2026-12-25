@@ -24,7 +24,18 @@ concluído: toda mudança de estado é um novo evento. Dados operacionais, como 
 | `journal_mode = WAL` (em disco) | Leitores não bloqueiam o escritor, nem o contrário. Se o WAL não ativar, a abertura falha. |
 | `busy_timeout` (padrão: 5000 ms) | Espera por um lock em vez de falhar na primeira disputa. |
 | `foreign_keys = ON` | Impede eventos órfãos. |
+| `recursive_triggers = ON` | Faz `INSERT OR REPLACE` disparar os triggers de `DELETE`. Sem isso, ele reescreveria o histórico em silêncio. |
 | `synchronous = FULL` | Um commit confirmado resiste também a queda de energia, não só a `SIGKILL`. O padrão do driver em WAL é `NORMAL`, que não garante isso. |
+
+### Por que o `busy_timeout` não basta para ativar o WAL
+
+Na primeira abertura, o SQLite converte o banco para WAL: lê o cabeçalho e promove essa leitura a escrita. Se
+outra conexão já reservou a escrita, ele falha **na hora** com `SQLITE_BUSY`, sem consultar o `busy_timeout`,
+porque duas leituras esperando a mesma promoção ficariam em deadlock. Com 6 processos abrindo juntos um banco
+novo, 14 de 60 aberturas falharam assim.
+
+Por isso, `openDatabase` repete a conversão a cada 10 ms até o prazo de `busyTimeoutMs`. O modo WAL fica gravado
+no arquivo, então as aberturas seguintes não passam por essa disputa.
 
 ### Por que `better-sqlite3` e não `node:sqlite`
 
