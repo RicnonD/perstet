@@ -55,17 +55,19 @@ const MIGRATIONS: readonly string[] = [
   `,
 ];
 
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
 /** Cria ou atualiza o schema. Se qualquer parte falhar, o banco fica como estava. */
 export function migrate(db: SqliteDatabase): void {
   // IMMEDIATE: se dois processos abrirem um banco novo juntos, o segundo espera e lê a versão já atualizada.
   db.transaction(() => {
     const version = db.pragma('user_version', { simple: true }) as number;
-    if (version > MIGRATIONS.length) {
+    if (version > SCHEMA_VERSION) {
       throw new Error(
-        `O banco "${db.name}" está na versão ${version} do schema, mas este motor só conhece até a ${MIGRATIONS.length}.`,
+        `O banco "${db.name}" está na versão ${version} do schema, mas este motor só conhece até a ${SCHEMA_VERSION}.`,
       );
     }
     for (const migration of MIGRATIONS.slice(version)) db.exec(migration);
-    db.pragma(`user_version = ${MIGRATIONS.length}`);
+    db.pragma(`user_version = ${SCHEMA_VERSION}`);
   }).immediate();
 }

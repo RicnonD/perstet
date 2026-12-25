@@ -6,6 +6,11 @@
     "moduleResolution": "nodenext",
     "types": ["node"],
 
+    // Dizem ao TypeScript que o `dist/src/index.js` de `exports` vem de `src/index.ts`. Assim, o `import 'perstet'` dos
+    // exemplos é conferido mesmo antes do build.
+    "rootDir": ".",
+    "outDir": "dist",
+
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,

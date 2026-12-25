@@ -8,6 +8,9 @@ processo e retomam de onde pararam, sem reexecutar passos já concluídos.
 - `npm test`: roda a suíte com Vitest.
 - `npm run test:chaos [semente] [segundos]`: mata workers reais e confere as garantias (ADR 0006).
 - `npm run typecheck`: checa os tipos com `tsc --noEmit`.
+- `npm run build`: compila a biblioteca, a CLI e os exemplos em `dist/`.
+- `npm run example:simples` e `npm run example:queda`: compilam e rodam os exemplos.
+- `npm run cli -- help`: CLI (`inspect`, `dlq`, `replay`). Não use `npx perstet` (ADR 0007).
 
 ## Mapa do código
 
@@ -15,6 +18,9 @@ processo e retomam de onde pararam, sem reexecutar passos já concluídos.
   `ExecutionStore`.
 - `src/store/`: abertura do SQLite, schema e implementação de `ExecutionStore`; único lugar que conhece o driver.
 - `src/worker/`: polling, lease, retry e dead-letter (Fase 3).
+- `src/index.ts`: ponto de entrada público. Exportar um nome novo é uma decisão.
+- `src/cli/`: formata as consultas e chega ao banco só por `src/store/`. `inspect` e `dlq` nunca alteram o banco.
+- `examples/`: exemplos executáveis, que importam de `'perstet'`.
 - `docs/adr/`: decisões arquiteturais. Leia os ADRs antes de mexer em armazenamento, replay ou concorrência.
 
 ## Regras permanentes

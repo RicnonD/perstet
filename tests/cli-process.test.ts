@@ -1,0 +1,119 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startExecution } from '../src/core/run.js';
+import { openDatabase, type SqliteDatabase } from '../src/store/database.js';
+import { createSqliteStore } from '../src/store/sqlite-store.js';
+import type { ChaosChildConfig } from './chaos/chaos-child.js';
+import { readEvidence, readJournal } from './chaos/evidence.js';
+import { createPedido } from './chaos/pedido.js';
+import { ChildProcesses } from './chaos/processes.js';
+import { verify } from './chaos/verify.js';
+import { type CompiledTests, compileTests } from './support/compile.js';
+
+let compiled: CompiledTests;
+let directory: string;
+let children: ChildProcesses;
+const connections: SqliteDatabase[] = [];
+
+beforeAll(() => {
+  compiled = compileTests();
+  directory = mkdtempSync(join(tmpdir(), 'dee-cli-process-'));
+  children = new ChildProcesses();
+});
+
+afterAll(async () => {
+  await children?.killAll();
+  for (const connection of connections) connection.close();
+  if (directory !== undefined) rmSync(directory, { recursive: true, maxRetries: 10, retryDelay: 100 });
+  compiled?.remove();
+});
+
+/** Roda a CLI como processo, do jeito que o `bin` do pacote faz. */
+function perstet(...args: string[]) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [compiled.pathOf('src/cli/main.ts'), ...args], {
+    encoding: 'utf8',
+  });
+  return { status, stdout, stderr };
+}
+
+function openStore(path: string) {
+  const db = openDatabase(path);
+  connections.push(db);
+  return { db, store: createSqliteStore(db) };
+}
+
+describe('a CLI como processo', () => {
+  it('imprime o resultado na saída padrão e termina com o código 0', () => {
+    const path = join(directory, 'simples.db');
+    startExecution(openStore(path).store, createPedido(() => {}), { id: 'p1', valor: 5 }, { executionId: 'p1' });
+
+    const result = perstet('inspect', path, 'p1');
+
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    expect(result.stdout).toMatch(/^Execução p1\n/);
+  });
+
+  it.each([
+    ['1 quando o pedido falha', ['dlq', 'nao-existe.db'], 1],
+    ['2 quando o comando está errado', ['apagar'], 2],
+  ])('termina com o código %s e só escreve na saída de erro', (_name, args, status) => {
+    expect(perstet(...args)).toEqual({ status, stdout: '', stderr: expect.stringMatching(/^Erro: /) });
+  });
+});
+
+it('consultas e replay com workers gravando não falham nem atrapalham os workers', async () => {
+  const path = join(directory, 'ativo.db');
+  const { db, store } = openStore(path);
+  const pedido = createPedido(() => {});
+  const inputs: { id: string; valor: number }[] = [];
+  const start = (id: string) => {
+    inputs.push({ id, valor: inputs.length });
+    startExecution(store, pedido, inputs.at(-1) as (typeof inputs)[number], { executionId: id });
+  };
+  start('devolvida');
+  store
+    .acquire({ workflowNames: ['pedido'], leaseMs: 60_000, maxAttempts: 10 })
+    ?.deadLetter({ name: 'Error', message: 'motivo original' });
+
+  const journals = [1, 2, 3].map((worker) => join(directory, `ativo-${worker}.ndjson`));
+  const workers = journals.map((journalPath, index) =>
+    children.start(compiled.pathOf('tests/chaos/chaos-child.ts'), {
+      databasePath: path,
+      journalPath,
+      seed: `ativo/${index}`,
+      leaseMs: 30_000,
+      maxPauseMs: 3,
+      stallRate: 0,
+      failureRate: 0,
+    } satisfies ChaosChildConfig),
+  );
+  const completed = () => Number(/(\d+) COMPLETED/.exec(perstet('inspect', path).stdout)?.[1] ?? 0);
+
+  // Sempre há trabalho novo enquanto as consultas rodam, então elas de fato disputam o banco com os workers.
+  for (let round = 1; completed() < 30; round++) {
+    for (let order = 1; order <= 10; order++) start(`p${round}-${order}`);
+    expect(perstet('dlq', path)).toMatchObject({ status: 0, stderr: '', stdout: expect.stringContaining('motivo original') });
+    expect(perstet('inspect', path, `p${round}-1`)).toMatchObject({ status: 0, stderr: '' });
+  }
+  expect(perstet('replay', path, 'devolvida')).toMatchObject({ status: 0, stderr: '' });
+  while (completed() < inputs.length) await sleep(20);
+
+  expect(perstet('dlq', path).stdout).toBe('Nenhuma execução em DEAD_LETTER.\n');
+  expect(workers.map((worker) => worker.process.exitCode)).toEqual([null, null, null]);
+  await children.killAll();
+  const journal = journals.flatMap(readJournal);
+  expect(journal.filter((entry) => entry.type === 'warning')).toEqual([]);
+  // O verificador não conhece a dead-letter. Que a execução devolvida terminou, a contagem acima já mostrou.
+  const evidence = readEvidence(db, inputs.slice(1), journal);
+  const verdict = verify({
+    ...evidence,
+    executions: evidence.executions.filter(({ id }) => id !== 'devolvida'),
+    journal: journal.filter((entry) => !('executionId' in entry && entry.executionId === 'devolvida')),
+  });
+  expect(verdict.violations).toEqual([]);
+  expect(verdict.stats).toMatchObject({ executions: inputs.length - 1, expiredLeases: 0, repeatedSteps: 0 });
+}, 30_000);

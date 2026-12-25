@@ -8,6 +8,21 @@ export interface Failure {
   readonly cause?: Failure;
 }
 
+/** Conteúdo de `ATTEMPT_STARTED` no histórico. */
+export interface AttemptStarted {
+  /** Tentativas seguidas sem concluir nenhum passo, contando esta. */
+  readonly attempt: number;
+  readonly leaseToken: number;
+}
+
+/** Conteúdo de `ATTEMPT_FAILED` no histórico. */
+export interface AttemptFailed {
+  readonly attempt: number;
+  readonly error: Failure;
+  /** Hora da próxima tentativa, ou `null` se a execução foi para `DEAD_LETTER`. */
+  readonly retryAt: number | null;
+}
+
 export interface AcquireOptions {
   /** Só execuções destes workflows são entregues. */
   readonly workflowNames: readonly string[];

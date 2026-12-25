@@ -1,0 +1,249 @@
+# Perstet
+
+Motor de execução durável em TypeScript e SQLite. Workflows sobrevivem à queda do processo e retomam de onde pararam,
+sem repetir os passos já concluídos. Roda 100% local: sem servidor, fila externa ou contêiner.
+
+> **In English:** Perstet is a small durable execution engine, in the spirit of Temporal, built with TypeScript and
+> SQLite. A workflow survives a process crash and resumes where it stopped: completed steps never run again, and an
+> interrupted step may run again with the same idempotency key. It runs entirely on your machine, and its guarantees are
+> checked by killing real worker processes. The documentation is in Portuguese.
+
+## O problema
+
+Um pedido passa por três sistemas: reservar o item, cobrar o cliente e agendar a entrega. Se o processo morrer logo depois
+da cobrança, o que fazer ao voltar? Recomeçar pode cobrar duas vezes. Desistir deixa um pedido pago que nunca sai.
+
+A saída comum é espalhar colunas de status, tarefas agendadas e tentativas pelo código. Um motor de execução durável
+resolve isso em um lugar só: grava cada passo concluído em um histórico e, depois da queda, roda o workflow de novo
+aproveitando o que já foi feito.
+
+## Demonstração
+
+Em `npm run example:queda`, um worker se mata com `SIGKILL` no pior momento: depois de cobrar e antes de gravar que
+cobrou.
+
+```text
+[worker 1] reservar: teclado separado
+[worker 1] cobrar: chave 728ff01b3d10, R$ 250 cobrados
+
+O worker 1 morreu. O banco sabe que "cobrar" começou, mas não que terminou.
+
+[worker 2] a execução ainda é do worker 1; esperando o lease dele vencer
+[worker 2] cobrar: chave 728ff01b3d10, já paga, mesmo recibo
+[worker 2] enviar: teclado a caminho
+[worker 2] execução: completed
+
+Cobranças feitas pelo gateway: 1.
+```
+
+- **`reservar` já estava concluído e não rodou de novo.**
+- **`cobrar` foi interrompido e rodou de novo, com a mesma chave.** O motor não tem como saber se a cobrança aconteceu.
+  Quem evita a cobrança dupla é o gateway, que reconhece a chave.
+
+O histórico conta o que houve:
+
+```text
+> npm run cli -- inspect examples/queda.db pedido-1
+
+Linha do tempo (UTC)
+
+   1  2026-12-25 18:24:53.412  WORKFLOW_STARTED
+   2  2026-12-25 18:24:53.536  ATTEMPT_STARTED     tentativa 1, lease 1
+   3  2026-12-25 18:24:53.537  STEP_STARTED        reservar
+   4  2026-12-25 18:24:53.540  STEP_COMPLETED      reservar → "reserva-teclado"
+   5  2026-12-25 18:24:53.541  STEP_STARTED        cobrar
+   6  2026-12-25 18:24:54.562  ATTEMPT_FAILED      tentativa 1, LeaseExpiredError: O worker parou de renovar o lease antes de terminar.
+   7  2026-12-25 18:24:54.562  ATTEMPT_STARTED     tentativa 2, lease 2
+   8  2026-12-25 18:24:54.565  STEP_STARTED        cobrar (2ª vez)
+   9  2026-12-25 18:24:54.567  STEP_COMPLETED      cobrar → "recibo-1"
+  10  2026-12-25 18:24:54.567  STEP_STARTED        enviar
+  11  2026-12-25 18:24:54.568  STEP_COMPLETED      enviar → "envio-teclado"
+  12  2026-12-25 18:24:54.570  WORKFLOW_COMPLETED  {"recibo":"recibo-1","envio":"envio-teclado"}
+```
+
+O cabeçalho da saída foi omitido.
+
+## Como rodar
+
+Você precisa só do Node.js 22.12 ou mais novo. Na pasta do projeto:
+
+```sh
+npm ci
+npm run example:queda
+```
+
+O segundo exemplo termina um pedido e manda outro para dead-letter, por um erro que repetir não resolve. Com o banco que
+ele deixa, dá para experimentar a CLI:
+
+```sh
+npm run example:simples
+npm run cli -- inspect examples/simples.db
+npm run cli -- dlq examples/simples.db
+npm run cli -- inspect examples/simples.db pedido-2
+npm run cli -- replay examples/simples.db pedido-2
+```
+
+Esses comandos já compilam o projeto. Para só compilar, use `npm run build`.
+
+**Use `npm run cli`, e não `npx perstet`.** O pacote não está publicado no npm. O `npm run` só roda o código desta pasta,
+enquanto o `npx` poderia baixar e executar um pacote de terceiros com o mesmo nome.
+
+## Uso
+
+```ts
+import { createSqliteStore, createWorker, openDatabase, startExecution, workflow } from 'perstet';
+import { entregas, estoque, pagamentos } from './servicos.js';
+
+interface PedidoInput {
+  readonly item: string;
+  readonly valor: number;
+}
+
+const pedido = workflow('pedido', async ({ step }, { item, valor }: PedidoInput) => {
+  await step('reservar', () => estoque.reservar(item));
+  const recibo = await step('cobrar', ({ idempotencyKey }) => pagamentos.cobrar(valor, idempotencyKey));
+  await step('enviar', () => entregas.agendar(item));
+  return recibo;
+});
+
+const db = openDatabase('loja.db');
+const store = createSqliteStore(db);
+
+// O ID próprio impede criar o mesmo pedido duas vezes.
+startExecution(store, pedido, { item: 'teclado', valor: 250 }, { executionId: 'pedido-1042' });
+
+const stop = new AbortController();
+process.once('SIGINT', () => stop.abort());
+await createWorker(store, [pedido]).run(stop.signal);
+db.close();
+```
+
+Três regras para quem escreve um workflow:
+
+- **Todo efeito fica dentro de um passo.** O código fora dos passos roda de novo a cada retomada, então relógio, sorteio,
+  rede e disco também ficam dentro.
+- **Os passos são sequenciais,** cada um com uma chave única, e o retorno precisa caber em JSON.
+- **Falha esperada é retornada, e não lançada.** Um erro lançado encerra a rodada, mesmo com `try/catch`, e o worker tenta de
+  novo mais tarde. Para um erro que repetir não resolve, lance `PermanentError`.
+
+## CLI
+
+| Comando | O que faz |
+|---|---|
+| `npm run cli -- inspect <banco>` | Lista as execuções e o que falta para cada uma andar |
+| `npm run cli -- inspect <banco> <execução>` | Mostra a linha do tempo de uma execução |
+| `npm run cli -- dlq <banco>` | Lista as execuções em `DEAD_LETTER` e o motivo |
+| `npm run cli -- replay <banco> <execução>` | Devolve à fila uma execução em `DEAD_LETTER` |
+| `npm run cli -- help` | Mostra a ajuda |
+
+`inspect` e `dlq` abrem o banco só para leitura e podem ser usados com os workers rodando. Textos longos aparecem cortados.
+Ao inspecionar uma execução, `--full` mostra tudo, inclusive a pilha dos erros, que pode expor caminhos da sua máquina.
+
+No PowerShell, escreva o `--` entre aspas quando usar `--full`. Sem elas, o PowerShell descarta o `--`, e a opção não chega
+à CLI:
+
+```sh
+npm run cli '--' inspect examples/simples.db pedido-2 --full
+```
+
+`replay` só aceita uma execução em `DEAD_LETTER`. Uma execução concluída, na fila ou em andamento é recusada, sem mudar nada.
+O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2 quando o comando está escrito errado.
+
+## Garantias
+
+| Situação | O que acontece |
+|---|---|
+| Passo concluído | Nunca roda de novo. A retomada usa o resultado gravado. |
+| Passo interrompido | Pode rodar de novo, sempre com a mesma chave de idempotência. |
+| Worker morre | O lease vence, por padrão em até 30 s, e outro worker assume. |
+| Worker trava e volta depois de perder o lease | O banco recusa suas gravações. |
+| Falha passageira | Nova tentativa com espera crescente, até 10 seguidas sem concluir nenhum passo. |
+| Erro permanente ou tentativas esgotadas | A execução vai para `DEAD_LETTER` e espera um replay manual. |
+| Código do workflow mudou a ordem ou o nome dos passos | A execução vai para `DEAD_LETTER`, sem misturar o resultado de um passo com o de outro. |
+
+## Limites
+
+**O motor não promete execução exatamente uma vez.** Entre o efeito externo e a gravação existe uma janela que nenhum motor
+elimina sozinho. Por isso, o sistema externo precisa reconhecer a chave de idempotência.
+
+O que ainda não foi provado:
+
+- **Só foi testado no Windows 11.** O driver traz binários para Linux e macOS, mas nada foi rodado neles. O workflow em
+  `.github/workflows/ci.yml` está pronto para rodar os testes em Linux, mas ainda não rodou.
+- **Queda de energia não é testada.** O banco usa `synchronous = FULL` para resistir a ela, mas o teste de caos só mata
+  processos.
+- **O teste de caos mostra o que aconteceu em uma rodada.** Ele não prova a ausência de defeitos.
+
+O que faz parte do desenho:
+
+- **Cada worker roda uma execução por vez,** e cada execução tem um só dono por vez. Mais paralelismo exige mais workers.
+- **Os workers precisam ser atualizados juntos.** Um worker com código antigo pode mandar para `DEAD_LETTER` uma execução
+  iniciada pelo código novo. Ainda não há versionamento de workflows.
+- **Tudo roda em uma máquina.** O SQLite aceita uma gravação por vez e não funciona em disco de rede neste modo.
+- **O histórico só cresce.** Não há limpeza nem compactação.
+- **Entradas, resultados e mensagens de erro ficam no banco como foram gravados.** Não ponha segredos neles.
+
+## Arquitetura
+
+| Parte | Responsabilidade |
+|---|---|
+| `src/core/` | Workflows, passos e replay. Não conhece banco, fila nem CLI. |
+| `src/worker/` | Fila, lease, novas tentativas e dead-letter. Só depende do núcleo. |
+| `src/store/` | SQLite: gravação e consulta. É o único lugar que conhece o driver. |
+| `src/cli/` | Formata as consultas. Chega ao banco por `src/store/`. |
+
+A única dependência de produção é o `better-sqlite3`. As decisões, com as alternativas descartadas, estão nos ADRs:
+
+- [0001: SQLite local com log de eventos append-only](docs/adr/0001-sqlite-append-only-event-log.md)
+- [0002: Modelo de replay determinístico](docs/adr/0002-deterministic-replay-model.md)
+- [0003: Workers com lease, retry e dead-letter](docs/adr/0003-lease-based-worker-and-retries.md)
+- [0004: Contrato de execução dos passos](docs/adr/0004-step-execution-contract.md)
+- [0005: Política de lease, retry e dead-letter](docs/adr/0005-worker-lease-and-retry-policy.md)
+- [0006: Testes de queda e de caos com processos reais](docs/adr/0006-crash-and-chaos-testing.md)
+- [0007: CLI, leitura sem alterar o banco e build](docs/adr/0007-cli-read-only-access-and-build.md)
+
+## Teste de caos
+
+`npm run test:chaos` roda cinco workers em processos próprios, mata um deles a todo momento e trava outros por mais tempo
+que o lease. No fim, confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma
+rodada real de 60 s, com a semente 2026 e lease de 600 ms:
+
+```text
+  Execuções concluídas                       1866 de 1866
+  Passos concluídos                          5598
+  Efeitos disparados                         5939
+  Passos com efeito repetido                 322
+  Workers mortos com SIGKILL                 127
+  Leases vencidos (quedas e travamentos)     206
+  Workers vivos barrados por perder o lease  78
+  Falhas provocadas nos passos               182
+  Efeitos atrasados de quem perdeu o lease   0
+  Avisos de banco ocupado                    0
+  Tempo para esvaziar a fila no fim          0.8 s
+
+Garantias
+  ok      Passo concluído nunca roda de novo
+  ok      Passo repetido usa sempre a mesma chave de idempotência
+  ok      Efeitos e histórico contam a mesma história
+  ok      Histórico sem lacunas
+  ok      Token de lease sempre cresce
+  ok      Nenhuma tentativa sobreposta
+  ok      Toda execução termina com o resultado certo
+  ok      Banco íntegro (integrity_check)
+  ok      Nenhuma falha além das provocadas
+
+Resultado: aprovado
+```
+
+Os argumentos são opcionais: `npm run test:chaos 2026 60` repete os mesmos sorteios por 60 segundos. A ordem entre os
+processos muda a cada vez, então os números também mudam.
+
+## Desenvolvimento
+
+```sh
+npm test
+npm run typecheck
+npm run test:chaos
+```
+
+`npm test` inclui testes que matam um processo em sete pontos exatos, inclusive no meio de uma transação.

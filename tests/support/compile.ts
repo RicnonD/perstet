@@ -10,8 +10,8 @@ export interface CompiledTests {
 }
 
 /**
- * Gera o JavaScript dos processos filhos em uma pasta só desta execução, para que `npm test` e `npm run test:chaos`
- * possam rodar ao mesmo tempo.
+ * Gera o JavaScript que os testes rodam como processo (workers, CLI e exemplos) em uma pasta só desta execução. Assim,
+ * `npm test` não depende de `dist/` e pode rodar junto com `npm run test:chaos` e com os exemplos.
  *
  * A pasta fica dentro de `node_modules` para que os filhos encontrem o `better-sqlite3`.
  */
@@ -24,8 +24,10 @@ export function compileTests(): CompiledTests {
   const remove = () => rmSync(directory, { recursive: true, maxRetries: 10, retryDelay: 100 });
 
   try {
-    // Dentro de `node_modules`, o Node não herda o `"type": "module"` do projeto.
-    writeFileSync(join(directory, 'package.json'), '{ "type": "module" }\n');
+    // Dentro de `node_modules`, o Node não herda o `package.json` do projeto. O nome e o ponto de entrada fazem o
+    // `import 'perstet'` dos exemplos chegar ao código desta pasta, e não ao de `dist/`.
+    const manifest = { name: 'perstet', type: 'module', exports: './src/index.js' };
+    writeFileSync(join(directory, 'package.json'), JSON.stringify(manifest));
     const { status, stdout, stderr, error } = spawnSync(
       process.execPath,
       [join(typescript, 'bin/tsc'), '-p', join(projectRoot, 'tsconfig.chaos.json'), '--outDir', directory],

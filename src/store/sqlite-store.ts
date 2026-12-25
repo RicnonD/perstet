@@ -9,7 +9,14 @@ import {
 } from '../core/errors.js';
 import type { Payload } from '../core/serialization.js';
 import type { ExecutionEvent, ExecutionStore } from '../core/store.js';
-import type { AcquireOptions, ExecutionQueue, Failure, Lease } from '../worker/queue.js';
+import type {
+  AcquireOptions,
+  AttemptFailed,
+  AttemptStarted,
+  ExecutionQueue,
+  Failure,
+  Lease,
+} from '../worker/queue.js';
 import { isBusy, type SqliteDatabase } from './database.js';
 import { migrate } from './schema.js';
 
@@ -21,7 +28,7 @@ export interface SqliteStoreOptions {
 /** O histórico e a fila ficam no mesmo banco, porque cada gravação confere o lease na mesma transação. */
 export interface SqliteStore extends ExecutionStore, ExecutionQueue {}
 
-interface EventRow {
+export interface EventRow {
   readonly type: string;
   /** Só é NULL nos eventos sem passo, em que não é lido. */
   readonly step_key: string;
@@ -130,8 +137,8 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
   }
 
   function recordFailure(executionId: string, error: Failure, retryAt: number | null): void {
-    const payload = JSON.stringify({ attempt: currentAttempt(executionId), error, retryAt });
-    appendNext(executionId, { type: 'ATTEMPT_FAILED', payload });
+    const failed: AttemptFailed = { attempt: currentAttempt(executionId), error, retryAt };
+    appendNext(executionId, { type: 'ATTEMPT_FAILED', payload: JSON.stringify(failed) });
   }
 
   function moveToDeadLetter(executionId: string, failure: Failure): void {
@@ -224,8 +231,8 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
       }
 
       const granted = grantLease.get(filter.now + leaseMs, id) as ExecutionRow;
-      const payload = JSON.stringify({ attempt: granted.attempts, leaseToken: granted.lease_token });
-      appendNext(id, { type: 'ATTEMPT_STARTED', payload });
+      const started: AttemptStarted = { attempt: granted.attempts, leaseToken: granted.lease_token };
+      appendNext(id, { type: 'ATTEMPT_STARTED', payload: JSON.stringify(started) });
       return createLease(granted, leaseMs);
     }
   });
@@ -243,7 +250,7 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
   };
 }
 
-function toEvent({ type, step_key: stepKey, payload }: EventRow): ExecutionEvent {
+export function toEvent({ type, step_key: stepKey, payload }: EventRow): ExecutionEvent {
   switch (type) {
     case 'WORKFLOW_STARTED':
     case 'WORKFLOW_COMPLETED':
