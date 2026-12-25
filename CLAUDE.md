@@ -6,6 +6,7 @@ processo e retomam de onde pararam, sem reexecutar passos já concluídos.
 ## Comandos
 
 - `npm test`: roda a suíte com Vitest.
+- `npm run test:chaos [semente] [segundos]`: mata workers reais e confere as garantias (ADR 0006).
 - `npm run typecheck`: checa os tipos com `tsc --noEmit`.
 
 ## Mapa do código
