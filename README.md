@@ -168,8 +168,9 @@ elimina sozinho. Por isso, o sistema externo precisa reconhecer a chave de idemp
 
 O que ainda não foi provado:
 
-- **Só foi testado no Windows 11.** O driver traz binários para Linux e macOS, mas nada foi rodado neles. O workflow em
-  `.github/workflows/ci.yml` está pronto para rodar os testes em Linux, mas ainda não rodou.
+- **Nada foi rodado no macOS.** O driver traz o binário, mas os testes só rodam no Windows 11, onde o projeto é
+  desenvolvido, e em Linux, no GitHub Actions.
+- **O teste de caos longo só rodou no Windows.** Em Linux rodam os de `npm test`, que também matam processos reais.
 - **Queda de energia não é testada.** O banco usa `synchronous = FULL` para resistir a ela, mas o teste de caos só mata
   processos.
 - **O teste de caos mostra o que aconteceu em uma rodada.** Ele não prova a ausência de defeitos.
@@ -247,3 +248,8 @@ npm run test:chaos
 ```
 
 `npm test` inclui testes que matam um processo em sete pontos exatos, inclusive no meio de uma transação.
+O GitHub Actions roda os testes e a checagem de tipos em Linux a cada Pull Request.
+
+## Licença
+
+[MIT](LICENSE)
