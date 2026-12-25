@@ -52,8 +52,17 @@ export interface WorkflowContext {
 
 export type WorkflowFunction<Input, Output> = (context: WorkflowContext, input: Input) => Promise<Output>;
 
+export interface WorkflowOptions {
+  /**
+   * Inteiro a partir de 1. Declare uma nova ao mudar a sequência de passos e esperas, e mantenha a antiga registrada no
+   * worker enquanto houver execuções dela. Padrão: 1.
+   */
+  readonly version?: number;
+}
+
 export interface Workflow<Input, Output> {
   readonly name: string;
+  readonly version: number;
   readonly fn: WorkflowFunction<Input, Output>;
 }
 
@@ -61,11 +70,20 @@ export interface Workflow<Input, Output> {
  * Define um workflow. Use {@link StepFunction | step} para todo efeito colateral: o código fora dos passos
  * roda de novo a cada retomada e precisa ser determinístico.
  *
+ * Uma execução termina na versão em que nasceu. Acrescentar, remover, renomear ou trocar de lugar um passo ou uma espera
+ * exige outra {@link WorkflowOptions.version | versão}, assim como mudar o formato da entrada ou do que um passo devolve.
+ * Corrigir o que um passo faz por dentro não exige.
+ *
  * @param name Identifica o workflow no banco. Renomear impede a retomada das execuções em andamento.
+ * @throws {RangeError} se a versão não é um inteiro a partir de 1.
  */
 export function workflow<Input, Output>(
   name: string,
   fn: WorkflowFunction<Input, Output>,
+  { version = 1 }: WorkflowOptions = {},
 ): Workflow<Input, Output> {
-  return { name, fn };
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new RangeError(`A versão do workflow "${name}" precisa ser um inteiro a partir de 1: ${version}.`);
+  }
+  return { name, version, fn };
 }

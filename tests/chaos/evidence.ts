@@ -23,6 +23,15 @@ export interface WaitEntry extends WaitCall {
   readonly at: number;
 }
 
+/** Um worker pegou a execução, e estas eram as versões que ele registrava. */
+export interface AcquiredEntry {
+  readonly type: 'acquired';
+  readonly executionId: string;
+  readonly token: number;
+  readonly versions: readonly number[];
+  readonly at: number;
+}
+
 /** Um envio de sinal, anotado por quem enviou. */
 export interface SignalEntry {
   readonly type: 'signal';
@@ -40,6 +49,7 @@ export type JournalEntry =
   | EffectEntry
   | WaitEntry
   | SignalEntry
+  | AcquiredEntry
   /** A tentativa conseguiu registrar a própria falha. */
   | { readonly type: 'failed'; readonly executionId: string; readonly token: number }
   /** A tentativa vai devolver a execução à fila. `held`: ela ainda tinha o lease. */
@@ -90,6 +100,7 @@ export interface StoredSignal {
 
 export interface StoredExecution {
   readonly id: string;
+  readonly workflowVersion: number;
   readonly status: string;
   readonly leaseToken: number;
   readonly leaseExpiresAt: number | null;
@@ -127,7 +138,9 @@ export function readEvidence(
   `);
   const executions = db
     .prepare<[], Omit<StoredExecution, 'events'>>(`
-      SELECT id, status, lease_token AS leaseToken, lease_expires_at AS leaseExpiresAt FROM executions ORDER BY rowid
+      SELECT id, workflow_version AS workflowVersion, status, lease_token AS leaseToken,
+        lease_expires_at AS leaseExpiresAt
+      FROM executions ORDER BY rowid
     `)
     .all()
     .map((execution) => ({ ...execution, events: selectEvents.all(execution.id) }));

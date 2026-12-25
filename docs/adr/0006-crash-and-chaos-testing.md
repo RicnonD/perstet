@@ -1,6 +1,6 @@
 # ADR 0006: Testes de queda e de caos com processos reais
 
-- **Status:** aceito, complementado pelo [ADR 0008](0008-durable-waits.md)
+- **Status:** aceito, complementado pelos ADRs [0008](0008-durable-waits.md) e [0009](0009-workflow-versioning.md)
 - **Data:** 2026-12-25
 
 ## Contexto

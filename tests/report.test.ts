@@ -21,6 +21,9 @@ const result: ChaosResult = {
     duplicateSignals: 90,
     lateSignals: 40,
     interruptedWaits: 20,
+    newVersion: 300,
+    passedOver: 40,
+    handedOver: 25,
   },
   kills: 130,
   drainSeconds: 1.25,
@@ -29,6 +32,7 @@ const result: ChaosResult = {
     executions: [
       {
         id: 'pedido-7',
+        workflowVersion: 1,
         status: 'PENDING',
         leaseToken: 1,
         leaseExpiresAt: null,
@@ -77,6 +81,9 @@ describe('relatório do caos', () => {
     ['sinais repetidos', { stats: { ...result.stats, duplicateSignals: 0 } }],
     ['sinais recusados por atraso', { stats: { ...result.stats, lateSignals: 0 } }],
     ['esperas interrompidas por uma queda', { stats: { ...result.stats, interruptedWaits: 0 } }],
+    ['execuções da versão nova', { stats: { ...result.stats, newVersion: 0 } }],
+    ['execuções deixadas na fila', { stats: { ...result.stats, passedOver: 0 } }],
+    ['execuções que passaram por workers de versões diferentes', { stats: { ...result.stats, handedOver: 0 } }],
   ])('sem %s, o caos não exercitou o motor e é reprovado', (name, changes) => {
     const idle: ChaosResult = { ...result, ...changes };
 

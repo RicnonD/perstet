@@ -16,6 +16,7 @@ export interface CurrentWait extends Wait {
 export interface ExecutionSummary {
   readonly id: string;
   readonly workflowName: string;
+  readonly workflowVersion: number;
   /** `PENDING` inclui a execução em andamento: quem diz se ela tem dono é `leaseExpiresAt`. */
   readonly status: 'PENDING' | 'COMPLETED' | 'DEAD_LETTER';
   readonly createdAt: number;
@@ -47,6 +48,7 @@ export interface ExecutionDetails extends ExecutionSummary {
 export interface DeadLetter {
   readonly id: string;
   readonly workflowName: string;
+  readonly workflowVersion: number;
   readonly failedAt: number;
   /** A falha que tirou a execução da fila. */
   readonly failure: Failure;
@@ -68,8 +70,8 @@ export class UnreadableDatabaseError extends Error {
 }
 
 const SUMMARY_COLUMNS = `
-  id, workflow_name AS workflowName, status, created_at AS createdAt, next_attempt_at AS nextAttemptAt,
-  lease_expires_at AS leaseExpiresAt, wait_key AS waitKey, (
+  id, workflow AS workflowName, workflow_version AS workflowVersion, status, created_at AS createdAt,
+  next_attempt_at AS nextAttemptAt, lease_expires_at AS leaseExpiresAt, wait_key AS waitKey, (
     SELECT payload FROM events WHERE execution_id = executions.id AND step_key = wait_key AND type = 'WAIT_STARTED'
   ) AS waitPayload
 `;
@@ -149,7 +151,8 @@ function createReader(db: SqliteDatabase): ExecutionReader {
     ORDER BY created_at, rowid
   `);
   const selectDeadLetters = db.prepare<[], Omit<DeadLetter, 'failure'> & { readonly payload: string }>(`
-    SELECT executions.id, workflow_name AS workflowName, failed.created_at AS failedAt, failed.payload
+    SELECT executions.id, workflow AS workflowName, workflow_version AS workflowVersion,
+      failed.created_at AS failedAt, failed.payload
     FROM executions JOIN events AS failed ON failed.execution_id = executions.id
     WHERE status = 'DEAD_LETTER' AND failed.seq = (
       SELECT max(seq) FROM events WHERE execution_id = executions.id AND type = 'ATTEMPT_FAILED'

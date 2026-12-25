@@ -124,9 +124,9 @@ describe('bancos preparados', () => {
     let now = 1_000;
     const store = createSqliteStore(db, { now: () => now });
     startExecution(store, createWorkload(), 1);
-    store.acquire({ workflowNames: ['medicao'], leaseMs: 10, maxAttempts: 10 });
+    store.acquire({ workflows: [{ name: 'medicao', version: 1 }], leaseMs: 10, maxAttempts: 10 });
     now += 20;
-    store.acquire({ workflowNames: ['medicao'], leaseMs: 10, maxAttempts: 10 });
+    store.acquire({ workflows: [{ name: 'medicao', version: 1 }], leaseMs: 10, maxAttempts: 10 });
 
     expect(readTotals(db)).toMatchObject({ failedAttempts: 1, leased: 1 });
   });

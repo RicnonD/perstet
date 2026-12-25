@@ -19,6 +19,9 @@ export function missingCoverage({ kills, stats }: ChaosResult): string[] {
     'sinais repetidos': stats.duplicateSignals,
     'sinais recusados por atraso': stats.lateSignals,
     'esperas interrompidas por uma queda': stats.interruptedWaits,
+    'execuções da versão nova': stats.newVersion,
+    'execuções deixadas na fila por quem não conhece a versão': stats.passedOver,
+    'execuções que passaram por workers de versões diferentes': stats.handedOver,
   };
   return Object.entries(required).flatMap(([name, count]) => (count > 0 ? [] : [`não houve ${name}`]));
 }
@@ -46,6 +49,9 @@ export function formatReport(result: ChaosResult, { seed, seconds }: Pick<ChaosO
     ['Esperas encerradas pelo prazo', stats.timeouts],
     ['Sinais repetidos, descartados', stats.duplicateSignals],
     ['Sinais recusados por atraso', stats.lateSignals],
+    ['Execuções concluídas na versão nova', stats.newVersion],
+    ['Deixadas na fila por quem não conhece a versão', stats.passedOver],
+    ['Passaram por workers de versões diferentes', stats.handedOver],
     ['Avisos de banco ocupado', stats.busyWarnings],
     ['Tempo para esvaziar a fila no fim', `${drainSeconds.toFixed(1)} s`],
   ];

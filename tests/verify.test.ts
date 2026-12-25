@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  AcquiredEntry,
   EffectEntry,
   Evidence,
   JournalEntry,
@@ -23,6 +24,7 @@ function effect(stepKey: string, token: number, startedSeq: number, changes: Par
   return {
     type: 'effect',
     executionId: 'p1',
+    version: 1,
     stepKey,
     idempotencyKey: `chave-${stepKey}`,
     token,
@@ -34,12 +36,18 @@ function effect(stepKey: string, token: number, startedSeq: number, changes: Par
   };
 }
 
+/** Um worker que conhece as duas versões pegou a execução. */
+function acquired(token: number, changes: Partial<AcquiredEntry> = {}): AcquiredEntry {
+  return { type: 'acquired', executionId: 'p1', token, versions: [1, 2], at: token * 1_000, ...changes };
+}
+
 /**
  * Uma execução correta que passou por tudo: o worker 1 morreu entre o efeito de "cobrar" e a conclusão, o 2 registrou
  * uma falha em "enviar" e o 3 terminou.
  */
 const execution: StoredExecution = {
   id: 'p1',
+  workflowVersion: 1,
   status: 'COMPLETED',
   leaseToken: 3,
   leaseExpiresAt: null,
@@ -69,6 +77,9 @@ const journal: readonly JournalEntry[] = [
   effect('enviar', 2, 10),
   { type: 'failed', executionId: 'p1', token: 2 },
   effect('enviar', 3, 13),
+  acquired(1),
+  acquired(2),
+  acquired(3),
 ];
 
 const killedWorker = { worker: 1, killed: true, code: null, signal: 'SIGKILL', stderr: '' } as const;
@@ -108,6 +119,14 @@ function replaceEffect(startedSeq: number, changes: Partial<EffectEntry>): Evide
   };
 }
 
+/** Troca a anotação de quem pegou a execução com este token. Sem `entry`, a apaga. */
+function replaceAcquired(token: number, entry?: AcquiredEntry): Evidence {
+  return {
+    ...evidence,
+    journal: journal.flatMap((other) => (other.type === 'acquired' && other.token === token ? (entry ?? []) : other)),
+  };
+}
+
 function addToJournal(...entries: JournalEntry[]): Evidence {
   return { ...evidence, journal: [...journal, ...entries] };
 }
@@ -136,6 +155,9 @@ it('aceita uma execução correta e conta o que aconteceu com ela', () => {
       duplicateSignals: 0,
       lateSignals: 0,
       interruptedWaits: 0,
+      newVersion: 0,
+      passedOver: 0,
+      handedOver: 0,
     },
   });
 });
@@ -283,7 +305,7 @@ describe('falsificações que o verificador precisa detectar', () => {
     [
       'o SQLite aponta corrupção',
       'integrity',
-      { ...evidence, corruption: ['row 7 missing from index executions_pending'] },
+      { ...evidence, corruption: ['row 7 missing from index executions_ready'] },
     ],
     [
       'uma tentativa falha por um motivo que o teste não provocou',
@@ -310,10 +332,77 @@ describe('falsificações que o verificador precisa detectar', () => {
       'unexpected-failure',
       addToJournal({ type: 'warning', name: 'TypeError', message: 'x is not a function' }),
     ],
+    ['um passo roda com o código de outra versão', 'own-version', replaceEffect(8, { version: 2 })],
+    ['a execução muda de versão no banco', 'own-version', withExecution({ workflowVersion: 2 })],
+    [
+      'um worker pega uma execução de uma versão que não conhece',
+      'known-version',
+      replaceAcquired(2, acquired(2, { versions: [2] })),
+    ],
+    [
+      'uma tentativa grava algo, mas ninguém anotou quem a pegou',
+      'known-version',
+      replaceAcquired(3),
+    ],
   ];
 
   it.each(cases)('%s', (_name, rule, altered) => {
     expect(brokenRules(altered)).toContain(rule);
+  });
+});
+
+describe('versões', () => {
+  const newInput = { ...input, versao: 2 } as const;
+  /** A versão 2 cobra antes de reservar. */
+  const steps = ['cobrar', 'reservar', 'enviar'];
+  const newExecution: StoredExecution = {
+    ...execution,
+    workflowVersion: 2,
+    leaseToken: 1,
+    events: renumber([
+      event(1, 'WORKFLOW_STARTED', null, newInput),
+      event(2, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 1 }),
+      ...steps.flatMap((step) => [event(0, 'STEP_STARTED', step), event(0, 'STEP_COMPLETED', step, 1)]),
+      event(9, 'WORKFLOW_COMPLETED', null, expectedOutput(newInput)),
+    ]).map((stored) => ({ ...stored, createdAt: stored.seq * 1_000 })),
+  };
+  const correct: Evidence = {
+    ...evidence,
+    inputs: [newInput],
+    executions: [newExecution],
+    journal: [...steps.map((step, index) => effect(step, 1, 3 + 2 * index, { version: 2 })), acquired(1)],
+  };
+  /** Outra execução, pega por alguém enquanto a `p1` estava na fila, dos 1.000 aos 2.000 ms. */
+  const elsewhere = (changes: Partial<AcquiredEntry>) => acquired(1, { executionId: 'p9', at: 1_500, ...changes });
+
+  it('aceita uma execução da versão nova, que tem outra ordem de passos e outro resultado', () => {
+    const verdict = verify(correct);
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ executions: 1, newVersion: 1, passedOver: 0, handedOver: 0 });
+    expect(expectedOutput(newInput)).not.toBe(expectedOutput(input));
+  });
+
+  it('reprova uma execução da versão nova que terminou como a antiga', () => {
+    expect(brokenRules({ ...evidence, inputs: [newInput] })).toEqual(expect.arrayContaining(['final-result', 'own-version']));
+  });
+
+  it.each([
+    ['um worker que não conhece a versão pegou outra', { versions: [1] }, 1],
+    ['um worker que a conhece pegou outra', { versions: [1, 2] }, 0],
+    ['um worker que não a conhece pegou outra antes de ela nascer', { versions: [1], at: 999 }, 0],
+    ['um worker que não a conhece pegou outra depois de ela sair da fila', { versions: [1], at: 2_001 }, 0],
+  ])('conta como deixada para trás a execução na fila quando %s', (_name, changes, passedOver) => {
+    const verdict = verify({ ...correct, journal: [...correct.journal, elsewhere(changes)] });
+
+    expect(verdict.stats).toMatchObject({ passedOver });
+  });
+
+  it('conta a execução que passou por workers com conjuntos diferentes de versões', () => {
+    const verdict = verify(replaceAcquired(1, acquired(1, { versions: [1] })));
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ handedOver: 1 });
   });
 });
 
@@ -344,6 +433,7 @@ describe('esperas e sinais', () => {
   /** O workflow dorme, acorda na hora e recebe a aprovação antes do prazo. Alguém ainda manda um segundo valor. */
   const waiting: StoredExecution = {
     id: 'p2',
+    workflowVersion: 1,
     status: 'COMPLETED',
     leaseToken: 3,
     leaseExpiresAt: null,
@@ -381,6 +471,7 @@ describe('esperas e sinais', () => {
     waitEntry(SIGNAL_KEY, 'before', 13_000),
     waitEntry(SIGNAL_KEY, 'after', 14_000, APPROVAL),
     effectOf('enviar', 3, 15),
+    ...[1, 2, 3].map((token) => acquired(token, { executionId: 'p2' })),
   ];
   const correct: Evidence = {
     ...evidence,
@@ -574,12 +665,41 @@ describe('situações permitidas', () => {
         effect('reservar', 2, 4),
         effect('cobrar', 2, 6),
         effect('enviar', 2, 8),
+        acquired(2),
       ],
     };
 
     expect(verify({ ...released, executions: released.executions.map((e) => ({ ...e, leaseToken: 2 })) })).toMatchObject(
       { violations: [] },
     );
+  });
+
+  it('um worker morre logo depois de pegar a execução, antes de anotar que a pegou', () => {
+    const result = verify({
+      ...withExecution({
+        leaseToken: 4,
+        events: renumber([
+          ...execution.events.slice(0, 1),
+          event(0, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 1 }),
+          event(0, 'ATTEMPT_FAILED', null, { attempt: 1, error: { name: 'LeaseExpiredError' } }),
+          ...execution.events.slice(1).map((stored) => {
+            if (stored.type !== 'ATTEMPT_STARTED') return stored;
+            const { attempt, leaseToken } = JSON.parse(stored.payload ?? '{}') as { attempt: number; leaseToken: number };
+            return { ...stored, payload: JSON.stringify({ attempt, leaseToken: leaseToken + 1 }) };
+          }),
+        ]),
+      }),
+      // As anotações das outras tentativas, com o token e a posição que passaram a ter.
+      journal: journal.map((entry) => {
+        if (entry.type === 'effect') {
+          const { token, startedSeq, ownerToken, leaseExpiresAt } = entry;
+          return { ...entry, token: token + 1, startedSeq: startedSeq + 2, ownerToken: ownerToken + 1, leaseExpiresAt };
+        }
+        return entry.type === 'acquired' || entry.type === 'failed' ? { ...entry, token: entry.token + 1 } : entry;
+      }),
+    });
+
+    expect(result.violations).toEqual([]);
   });
 
   it('avisos de lease perdido e de banco ocupado são contados', () => {

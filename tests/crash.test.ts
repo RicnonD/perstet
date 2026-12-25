@@ -123,7 +123,7 @@ describe.concurrent('um processo morre em um ponto exato, e outro retoma', () =>
     expect(readHistory(store, input.id)).toEqual(history);
 
     const early = createSqliteStore(db, { now: () => NOW + LEASE_MS - 1 });
-    expect(early.acquire({ workflowNames: ['pedido'], leaseMs: LEASE_MS, maxAttempts: 10 })).toBeUndefined();
+    expect(early.acquire({ workflows: [{ name: 'pedido', version: 1 }], leaseMs: LEASE_MS, maxAttempts: 10 })).toBeUndefined();
 
     const second = await runChild(`${name}-2`, { databasePath, now: NOW + LEASE_MS });
 

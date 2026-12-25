@@ -19,7 +19,7 @@ export interface CliResult {
 }
 
 const USAGE = `Uso:
-  npm run cli -- inspect <banco>                        Lista as execuções.
+  npm run cli -- inspect <banco>                        Lista as execuções, com um resumo por versão do workflow.
   npm run cli -- inspect <banco> <execução> [--full]    Mostra a linha do tempo de uma execução.
   npm run cli -- dlq <banco>                            Lista as execuções em DEAD_LETTER e o motivo.
   npm run cli -- replay <banco> <execução>              Devolve à fila uma execução em DEAD_LETTER.
@@ -129,7 +129,8 @@ function withReader<T>(path: string, read: (reader: ExecutionReader) => T): T {
 
 function replay(path: string, executionId: string, now: () => number): string {
   // Confere antes, em somente leitura: abrir para escrita criaria o arquivo e, no banco de outro programa, as tabelas.
-  withReader(path, () => {});
+  const execution = withReader(path, (reader) => reader.findExecution(executionId));
+  if (execution === undefined) throw new ExecutionNotFoundError(executionId);
 
   const db = openDatabase(path);
   try {
@@ -137,7 +138,8 @@ function replay(path: string, executionId: string, now: () => number): string {
   } finally {
     db.close();
   }
-  return `A execução "${escapeControl(executionId)}" voltou à fila. O próximo worker livre a retoma, sem repetir os passos concluídos.`;
+  const code = `a versão ${execution.workflowVersion} de "${escapeControl(execution.workflowName)}"`;
+  return `A execução "${escapeControl(executionId)}" voltou à fila. O próximo worker livre que registre ${code} a retoma, sem repetir os passos concluídos.`;
 }
 
 function signal(path: string, executionId: string, key: string, value: unknown, now: () => number): string {

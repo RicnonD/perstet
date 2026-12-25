@@ -59,9 +59,17 @@ class StalledExecutionError extends Error {
   }
 }
 
+/** O JSON da lista separa as duas partes sem ambiguidade, qualquer que seja o nome. */
+function versionKey(name: string, version: number): string {
+  return JSON.stringify([name, version]);
+}
+
 /**
  * Cria um worker que roda as execuções dos `workflows` informados. Para mais paralelismo, crie mais workers, no
  * mesmo processo ou em outros, cada um com sua conexão.
+ *
+ * Informe todas as versões que ainda têm execuções. As de uma versão que nenhum worker conhece ficam na fila, sem gastar
+ * tentativas, até que um a conheça.
  */
 export function createWorker(
   queue: ExecutionQueue,
@@ -81,12 +89,15 @@ export function createWorker(
     random = Math.random,
   } = options;
 
-  const workflowsByName = new Map<string, Workflow<never, unknown>>();
+  const workflowsByVersion = new Map<string, Workflow<never, unknown>>();
   for (const workflow of workflows) {
-    if (workflowsByName.has(workflow.name)) throw new Error(`Há dois workflows com o nome "${workflow.name}".`);
-    workflowsByName.set(workflow.name, workflow);
+    const key = versionKey(workflow.name, workflow.version);
+    if (workflowsByVersion.has(key)) {
+      throw new Error(`Há dois workflows com o nome "${workflow.name}" na versão ${workflow.version}.`);
+    }
+    workflowsByVersion.set(key, workflow);
   }
-  const acquireOptions = { workflowNames: [...workflowsByName.keys()], leaseMs, maxAttempts };
+  const acquireOptions = { workflows: [...workflowsByVersion.values()], leaseMs, maxAttempts };
 
   async function runOnce(): Promise<RunOutcome> {
     const lease = queue.acquire(acquireOptions);
@@ -113,7 +124,8 @@ export function createWorker(
     };
 
     try {
-      const workflow = workflowsByName.get(lease.workflowName) as Workflow<never, unknown>;
+      const key = versionKey(lease.workflowName, lease.workflowVersion);
+      const workflow = workflowsByVersion.get(key) as Workflow<never, unknown>;
       // Se a supervisão vencer, a rodada segue em segundo plano, mas o lease já não é dela e nada mais é gravado.
       await Promise.race([
         runExecution(store, workflow, lease.executionId),

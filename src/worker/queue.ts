@@ -24,8 +24,8 @@ export interface AttemptFailed {
 }
 
 export interface AcquireOptions {
-  /** Só execuções destes workflows são entregues. */
-  readonly workflowNames: readonly string[];
+  /** Só execuções destes workflows, nestas versões, são entregues. As outras ficam na fila, intocadas. */
+  readonly workflows: readonly { readonly name: string; readonly version: number }[];
   readonly leaseMs: number;
   /** Uma execução abandonada nesta tentativa vai para `DEAD_LETTER` em vez de ser entregue de novo. */
   readonly maxAttempts: number;
@@ -41,6 +41,7 @@ export interface AcquireOptions {
 export interface Lease {
   readonly executionId: string;
   readonly workflowName: string;
+  readonly workflowVersion: number;
   /** Maior que o de qualquer dono anterior desta execução. */
   readonly token: number;
   /** Armazenamento preso a este lease, para `runExecution`. Cada gravação também renova o prazo. */
@@ -65,8 +66,8 @@ export interface Lease {
 /** Tudo o que o worker precisa do armazenamento. Como em `ExecutionStore`, o que retornou já é durável. */
 export interface ExecutionQueue {
   /**
-   * Entrega a execução disponível que espera há mais tempo e registra a tentativa. Se o dono anterior deixou o
-   * prazo vencer, registra também essa falha.
+   * Entrega a execução disponível que espera há mais tempo, qualquer que seja a versão, e registra a tentativa. Se o
+   * dono anterior deixou o prazo vencer, registra também essa falha.
    */
   acquire(options: AcquireOptions): Lease | undefined;
 

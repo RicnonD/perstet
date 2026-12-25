@@ -39,16 +39,16 @@ function read(path = file): ExecutionReader {
 }
 
 function acquire(): Lease {
-  const lease = store.acquire({ workflowNames: ['pedido'], leaseMs: LEASE_MS, maxAttempts: 10 });
+  const lease = store.acquire({ workflows: [{ name: 'pedido', version: 1 }], leaseMs: LEASE_MS, maxAttempts: 10 });
   if (lease === undefined) throw new Error('Nenhuma execução disponível.');
   return lease;
 }
 
 describe('leitura', () => {
   it('lista as execuções na ordem de criação, com o estado da fila', () => {
-    store.createExecution({ id: 'b', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'b', workflowName: 'pedido', workflowVersion: 1, input: null });
     clock.freeze(10);
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 2, input: null });
     acquire();
 
     const createdAt = clock.now() - 10;
@@ -56,6 +56,7 @@ describe('leitura', () => {
       {
         id: 'b',
         workflowName: 'pedido',
+        workflowVersion: 1,
         status: 'PENDING',
         createdAt,
         nextAttemptAt: createdAt,
@@ -65,6 +66,7 @@ describe('leitura', () => {
       {
         id: 'a',
         workflowName: 'pedido',
+        workflowVersion: 2,
         status: 'PENDING',
         createdAt: clock.now(),
         nextAttemptAt: clock.now(),
@@ -75,7 +77,7 @@ describe('leitura', () => {
   });
 
   it('diz o que uma execução suspensa espera, só enquanto ela espera', () => {
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 1, input: null });
     const wait = { kind: 'signal', until: clock.now() + 1_000 } as const;
     const { store: held } = acquire();
     held.appendEvent('a', 3, { type: 'WAIT_STARTED', stepKey: 'aprovacao', payload: JSON.stringify(wait) });
@@ -91,8 +93,8 @@ describe('leitura', () => {
   });
 
   it('lista os sinais que o workflow ainda não recebeu, por ordem de chegada', () => {
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
-    store.createExecution({ id: 'b', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 1, input: null });
+    store.createExecution({ id: 'b', workflowName: 'pedido', workflowVersion: 1, input: null });
     // Uma espera por tempo com a mesma chave não recebe sinal nenhum.
     for (const kind of ['signal', 'sleep'] as const) {
       const key = `de-${kind}`;
@@ -112,7 +114,7 @@ describe('leitura', () => {
   });
 
   it('devolve o histórico de uma execução com a posição e a hora de cada evento', () => {
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: '{"valor":5}' });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 1, input: '{"valor":5}' });
     clock.freeze(7);
     store.appendEvent('a', 2, { type: 'STEP_STARTED', stepKey: 'cobrar' });
 
@@ -129,7 +131,7 @@ describe('leitura', () => {
 
   it('lista só as execuções em dead-letter, com a falha mais recente, da mais antiga para a mais nova', () => {
     for (const id of ['a', 'b', 'c']) {
-      store.createExecution({ id, workflowName: 'pedido', input: null });
+      store.createExecution({ id, workflowName: 'pedido', workflowVersion: 1, input: null });
       clock.freeze(1);
     }
     const [a, b] = [acquire(), acquire()];
@@ -143,12 +145,12 @@ describe('leitura', () => {
     later.deadLetter(failure);
 
     expect(read().listDeadLetters()).toEqual([
-      { id: 'b', workflowName: 'pedido', failedAt: clock.now(), failure },
+      { id: 'b', workflowName: 'pedido', workflowVersion: 1, failedAt: clock.now(), failure },
     ]);
   });
 
   it('vê o último estado confirmado enquanto outra conexão grava, sem esperar por ela', () => {
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 1, input: null });
     const reader = read();
 
     db.exec('BEGIN IMMEDIATE');
@@ -162,7 +164,7 @@ describe('leitura', () => {
 
 describe('o banco não muda', () => {
   it('nem depois de uma queda, com gravações que ainda estão só no WAL', () => {
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 1, input: null });
     // Copiar os arquivos com a conexão aberta reproduz o que um SIGKILL deixa em disco.
     const crashed = join(directory, 'queda.db');
     for (const suffix of ['', '-wal']) copyFileSync(file + suffix, crashed + suffix);
@@ -176,7 +178,7 @@ describe('o banco não muda', () => {
   });
 
   it('nem quando foi fechado normalmente', () => {
-    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'a', workflowName: 'pedido', workflowVersion: 1, input: null });
     db.close();
     const before = readFileSync(file);
 
@@ -226,7 +228,7 @@ describe('caminhos e bancos recusados', () => {
   it('o banco de outro programa, mesmo com o mesmo número de versão', () => {
     const path = join(directory, 'outro.db');
     const other = openDatabase(path);
-    other.exec('CREATE TABLE clientes (nome TEXT); PRAGMA user_version = 3');
+    other.exec('CREATE TABLE clientes (nome TEXT); PRAGMA user_version = 4');
     other.close();
 
     expect(() => openReader(path)).toThrow('não é um banco deste motor');
@@ -238,7 +240,7 @@ describe('caminhos e bancos recusados', () => {
   ])('um schema de versão %s', (_name, version, advice) => {
     db.pragma(`user_version = ${version}`);
 
-    expect(() => openReader(file)).toThrow(`está na versão ${version} do schema, e esta consulta lê a 3. ${advice}`);
+    expect(() => openReader(file)).toThrow(`está na versão ${version} do schema, e esta consulta lê a 4. ${advice}`);
     expect(db.pragma('user_version', { simple: true })).toBe(version);
   });
 

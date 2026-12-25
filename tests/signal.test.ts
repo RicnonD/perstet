@@ -41,7 +41,7 @@ async function suspend(): Promise<void> {
 }
 
 function acquire(): Lease | undefined {
-  return store.acquire({ workflowNames: ['pedido'], leaseMs: 30_000, maxAttempts: 10 });
+  return store.acquire({ workflows: [{ name: 'pedido', version: 1 }], leaseMs: 30_000, maxAttempts: 10 });
 }
 
 describe('envio repetido', () => {

@@ -56,6 +56,15 @@ describe('histórico divergente', () => {
     expect(readHistory(store, executionId)).toEqual(before);
   });
 
+  it('a mensagem diz o que houve e como sair: versão nova, sem tirar a antiga', async () => {
+    await interruptAtC();
+
+    await expect(runExecution(store, sequence(['a', 'x']), executionId)).rejects.toThrow(
+      'Não-determinismo na execução "exec-1": a posição 2 do histórico é o passo "b", mas o workflow chamou o passo "x". ' +
+        'Declare uma versão nova e mantenha a antiga.',
+    );
+  });
+
   it('falha quando outro workflow tenta retomar a execução', async () => {
     const before = await interruptAtC();
     const body = vi.fn(async () => {});

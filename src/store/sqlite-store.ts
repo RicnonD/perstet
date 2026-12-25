@@ -42,7 +42,8 @@ const NEVER = Number.MAX_SAFE_INTEGER;
 
 interface ExecutionRow {
   readonly id: string;
-  readonly workflow_name: string;
+  readonly workflow: string;
+  readonly workflow_version: number;
   readonly status: 'PENDING' | 'COMPLETED' | 'DEAD_LETTER';
   readonly attempts: number;
   readonly lease_token: number;
@@ -59,7 +60,7 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
   migrate(db);
 
   const insertExecution = db.prepare(
-    'INSERT INTO executions (id, workflow_name, created_at, next_attempt_at) VALUES (?, ?, ?, ?)',
+    'INSERT INTO executions (id, workflow, workflow_version, created_at, next_attempt_at) VALUES (?, ?, ?, ?, ?)',
   );
   const selectExecution = db.prepare<[string], ExecutionRow>('SELECT * FROM executions WHERE id = ?');
   const insertEvent = db.prepare(
@@ -72,14 +73,22 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     .prepare<[string], number>('SELECT max(seq) + 1 FROM events WHERE execution_id = ?')
     .pluck();
 
+  // Busca a mais antiga de cada versão conhecida e fica com a mais antiga de todas. Um filtro simples sobre a fila inteira
+  // percorreria as execuções que este worker não conhece, com a trava de escrita na mão.
+  // O índice é fixo: depois de um ANALYZE com a fila inteira na mesma versão, o SQLite preferiria percorrer a tabela.
   // Entre as que esperam desde a mesma hora, o rowid mantém a ordem de criação.
-  const selectAvailable = db.prepare<[{ now: number; workflowNames: string }], ExecutionRow>(`
-    SELECT * FROM executions
-    WHERE status = 'PENDING'
-      AND next_attempt_at <= @now
-      AND (lease_expires_at IS NULL OR lease_expires_at <= @now)
-      AND workflow_name IN (SELECT value FROM json_each(@workflowNames))
-    ORDER BY next_attempt_at, rowid
+  const selectAvailable = db.prepare<[{ now: number; workflows: string }], ExecutionRow>(`
+    SELECT executions.* FROM json_each(@workflows) AS known CROSS JOIN executions ON executions.rowid = (
+      SELECT rowid FROM executions INDEXED BY executions_ready
+      WHERE status = 'PENDING'
+        AND workflow = known.value ->> 'name'
+        AND workflow_version = known.value ->> 'version'
+        AND next_attempt_at <= @now
+        AND (lease_expires_at IS NULL OR lease_expires_at <= @now)
+      ORDER BY next_attempt_at, rowid
+      LIMIT 1
+    )
+    ORDER BY next_attempt_at, executions.rowid
     LIMIT 1
   `);
   const grantLease = db.prepare<[number, string], ExecutionRow>(`
@@ -197,11 +206,11 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
 
   const history: ExecutionStore = {
     now,
-    createExecution({ id, workflowName, input }) {
+    createExecution({ id, workflowName, workflowVersion, input }) {
       write(id, () => {
         const createdAt = now();
         try {
-          insertExecution.run(id, workflowName, createdAt, createdAt);
+          insertExecution.run(id, workflowName, workflowVersion, createdAt, createdAt);
         } catch (error) {
           if (isUniqueViolation(error)) throw new ExecutionAlreadyExistsError(id);
           throw error;
@@ -212,7 +221,11 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     loadExecution(executionId) {
       const execution = selectExecution.get(executionId);
       if (execution === undefined) return undefined;
-      return { workflowName: execution.workflow_name, events: selectEvents.all(executionId).map(toEvent) };
+      return {
+        workflowName: execution.workflow,
+        workflowVersion: execution.workflow_version,
+        events: selectEvents.all(executionId).map(toEvent),
+      };
     },
     appendEvent(executionId, seq, event) {
       write(executionId, () => {
@@ -251,7 +264,7 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
   };
 
   function createLease(execution: ExecutionRow, leaseMs: number): Lease {
-    const { id, workflow_name: workflowName, lease_token: token } = execution;
+    const { id, workflow: workflowName, workflow_version: workflowVersion, lease_token: token } = execution;
 
     /** Confere o token e estende o prazo. Vem antes de cada gravação, na mesma transação. */
     const hold = (): void => {
@@ -270,6 +283,7 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     return {
       executionId: id,
       workflowName,
+      workflowVersion,
       token,
       store: {
         ...history,
@@ -297,8 +311,9 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     };
   }
 
-  const acquire = db.transaction(({ workflowNames, leaseMs, maxAttempts }: AcquireOptions): Lease | undefined => {
-    const filter = { now: now(), workflowNames: JSON.stringify(workflowNames) };
+  const acquire = db.transaction(({ workflows, leaseMs, maxAttempts }: AcquireOptions): Lease | undefined => {
+    const known = workflows.map(({ name, version }) => ({ name, version }));
+    const filter = { now: now(), workflows: JSON.stringify(known) };
     for (;;) {
       const available = selectAvailable.get(filter);
       if (available === undefined) return undefined;

@@ -1,6 +1,7 @@
 # ADR 0005: Política de lease, retry e dead-letter do worker
 
-- **Status:** aceito, complementado pelos ADRs [0007](0007-cli-read-only-access-and-build.md) e [0008](0008-durable-waits.md)
+- **Status:** aceito, complementado pelos ADRs [0007](0007-cli-read-only-access-and-build.md), [0008](0008-durable-waits.md) e
+  [0009](0009-workflow-versioning.md)
 - **Data:** 2026-12-25
 
 ## Contexto

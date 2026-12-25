@@ -40,12 +40,12 @@ function output(...args: string[]): string {
   return result.stdout;
 }
 
-function create(id: string, input: string | null = null): void {
-  store.createExecution({ id, workflowName: 'pedido', input });
+function create(id: string, input: string | null = null, workflowVersion = 1): void {
+  store.createExecution({ id, workflowName: 'pedido', workflowVersion, input });
 }
 
-function acquire(): Lease {
-  const lease = store.acquire({ workflowNames: ['pedido'], leaseMs: LEASE_MS, maxAttempts: 10 });
+function acquire(version = 1): Lease {
+  const lease = store.acquire({ workflows: [{ name: 'pedido', version }], leaseMs: LEASE_MS, maxAttempts: 10 });
   if (lease === undefined) throw new Error('Nenhuma execução disponível.');
   return lease;
 }
@@ -79,13 +79,16 @@ describe('inspect <banco>', () => {
 
     expect(output('inspect', file)).toBe(
       [
-        'EXECUÇÃO   WORKFLOW  CRIADA EM (UTC)          ESTADO',
-        'concluida  pedido    1970-01-01 00:16:40.000  COMPLETED',
-        'morta      pedido    1970-01-01 00:16:40.000  DEAD_LETTER',
-        'vencida    pedido    1970-01-01 00:16:40.000  PENDING: lease vencido, à espera de outro worker',
-        'agendada   pedido    1970-01-01 00:17:10.000  PENDING: nova tentativa em 1970-01-01 00:17:15.000',
-        'rodando    pedido    1970-01-01 00:17:10.000  PENDING: em andamento',
-        'nova       pedido    1970-01-01 00:17:10.000  PENDING: na fila',
+        'EXECUÇÃO   WORKFLOW  VERSÃO  CRIADA EM (UTC)          ESTADO',
+        'concluida  pedido    1       1970-01-01 00:16:40.000  COMPLETED',
+        'morta      pedido    1       1970-01-01 00:16:40.000  DEAD_LETTER',
+        'vencida    pedido    1       1970-01-01 00:16:40.000  PENDING: lease vencido em 1970-01-01 00:17:10.000, à espera de outro worker',
+        'agendada   pedido    1       1970-01-01 00:17:10.000  PENDING: nova tentativa em 1970-01-01 00:17:15.000',
+        'rodando    pedido    1       1970-01-01 00:17:10.000  PENDING: em andamento',
+        'nova       pedido    1       1970-01-01 00:17:10.000  PENDING: na fila desde 1970-01-01 00:17:10.000',
+        '',
+        'WORKFLOW  VERSÃO  NA FILA  EM ANDAMENTO  À ESPERA  DEAD_LETTER  COMPLETED  NA FILA DESDE (UTC)',
+        'pedido    1       2        1             1         1            1          1970-01-01 00:17:10.000',
         '',
         '6 execuções: 4 PENDING, 1 COMPLETED, 1 DEAD_LETTER.',
         '',
@@ -103,11 +106,28 @@ describe('inspect <banco>', () => {
     clock.freeze(1);
 
     expect(output('inspect', file).split('\n').slice(1, 6)).toEqual([
-      'por-tempo  pedido    1970-01-01 00:16:40.000  PENDING: espera "lembrete" até 1970-01-01 00:17:40.000',
-      'por-sinal  pedido    1970-01-01 00:16:40.000  PENDING: espera o sinal "aprovacao" até 1970-01-01 00:18:10.000',
-      'sem-prazo  pedido    1970-01-01 00:16:40.000  PENDING: espera o sinal "aprovacao", sem prazo',
-      'acordando  pedido    1970-01-01 00:16:40.000  PENDING: na fila',
-      'avisada    pedido    1970-01-01 00:16:40.000  PENDING: na fila',
+      'por-tempo  pedido    1       1970-01-01 00:16:40.000  PENDING: espera "lembrete" até 1970-01-01 00:17:40.000',
+      'por-sinal  pedido    1       1970-01-01 00:16:40.000  PENDING: espera o sinal "aprovacao" até 1970-01-01 00:18:10.000',
+      'sem-prazo  pedido    1       1970-01-01 00:16:40.000  PENDING: espera o sinal "aprovacao", sem prazo',
+      'acordando  pedido    1       1970-01-01 00:16:40.000  PENDING: na fila desde 1970-01-01 00:16:40.001',
+      'avisada    pedido    1       1970-01-01 00:16:40.000  PENDING: na fila desde 1970-01-01 00:16:40.000',
+    ]);
+  });
+
+  it('resume cada versão em uma linha, o que mostra se ainda há execuções da antiga', () => {
+    store.createExecution({ id: 'z', workflowName: 'estorno', workflowVersion: 1, input: null });
+    for (const [id, version] of [['c', 10], ['b', 2], ['a', 1]] as const) create(id, null, version);
+    acquire(1).deadLetter({ name: 'Error', message: 'falhou' });
+    acquire(2);
+    clock.freeze(5);
+    create('d', null, 10);
+
+    expect(output('inspect', file).split('\n').slice(7, 12)).toEqual([
+      'WORKFLOW  VERSÃO  NA FILA  EM ANDAMENTO  À ESPERA  DEAD_LETTER  COMPLETED  NA FILA DESDE (UTC)',
+      'estorno   1       1        0             0         0            0          1970-01-01 00:16:40.000',
+      'pedido    1       0        0             0         1            0          -',
+      'pedido    2       0        1             0         0            0          -',
+      'pedido    10      2        0             0         0            0          1970-01-01 00:16:40.000',
     ]);
   });
 
@@ -124,6 +144,77 @@ describe('inspect <banco>', () => {
     for (const other of paused) resume.run(other);
     return lease;
   }
+});
+
+describe('aviso de execuções paradas', () => {
+  const MINUTE = 60_000;
+  /** O aviso, sem o resto da listagem, ou `undefined` se ele não apareceu. */
+  const warning = () => /\n(Atenção: [^]*)$/.exec(output('inspect', file))?.[1];
+
+  it('só aparece quando a mais antiga está pronta há 1 minuto', () => {
+    create('p1', null, 2);
+    create('p2', null, 2);
+    clock.freeze(MINUTE - 1);
+    create('p3', null, 2);
+    expect(warning()).toBeUndefined();
+
+    clock.freeze(1);
+
+    expect(warning()).toBe(
+      [
+        'Atenção: há execuções prontas há 1 minuto ou mais, e nenhuma da mesma versão está em andamento.',
+        '  pedido, versão 2: 3 na fila, a mais antiga desde 1970-01-01 00:16:40.000',
+        'Um worker livre pegaria cada uma em cerca de 1 segundo. Confira se há algum rodando e se ele registra essas versões.',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('conta uma execução com o lease vencido como parada, a partir do vencimento', () => {
+    create('p1');
+    // Rodou por bem mais de 1 minuto antes de o worker morrer. Isso não é tempo parada.
+    const lease = acquire();
+    clock.freeze(10 * MINUTE);
+    lease.renew();
+    clock.freeze(LEASE_MS + MINUTE - 1);
+    expect(warning()).toBeUndefined();
+
+    clock.freeze(1);
+
+    expect(warning()).toContain('  pedido, versão 1: 1 na fila, a mais antiga desde 1970-01-01 00:27:10.000\n');
+  });
+
+  it('não aparece se algum worker roda a mesma versão, porque a fila só está cheia', () => {
+    create('p1');
+    create('p2');
+    clock.freeze(MINUTE);
+    acquire();
+
+    expect(warning()).toBeUndefined();
+  });
+
+  it('um worker de outra versão não esconde o problema, e só as paradas são citadas', () => {
+    create('p1', null, 1);
+    create('p2', null, 2);
+    clock.freeze(MINUTE);
+    acquire(2);
+
+    expect(warning()).toContain('  pedido, versão 1: 1 na fila, a mais antiga desde 1970-01-01 00:16:40.000\n');
+    expect(warning()).not.toContain('versão 2');
+  });
+
+  it('não confunde com paradas as que esperam, as agendadas e as que já saíram da fila', () => {
+    suspend('por-tempo', 'pausa', { kind: 'sleep', until: clock.now() + 2 * MINUTE });
+    suspend('sem-prazo', 'aprovacao', { kind: 'signal', until: null });
+    deadLetter('morta');
+    create('agendada');
+    acquire().retryIn(2 * MINUTE, { name: 'Error', message: 'API fora do ar' });
+    create('concluida');
+    store.appendEvent('concluida', 2, { type: 'WORKFLOW_COMPLETED', payload: null });
+    clock.freeze(2 * MINUTE - 1);
+
+    expect(warning()).toBeUndefined();
+  });
 });
 
 describe('inspect <banco> <execução>', () => {
@@ -149,7 +240,7 @@ describe('inspect <banco> <execução>', () => {
       [
         'Execução p1',
         '',
-        '  Workflow    pedido',
+        '  Workflow    pedido, versão 1',
         '  Estado      COMPLETED',
         '  Criada em   1970-01-01 00:16:40.000',
         '  Tentativas  2, com 1 falha',
@@ -304,9 +395,9 @@ describe('dlq <banco>', () => {
 
     expect(output('dlq', file)).toBe(
       [
-        'EXECUÇÃO  WORKFLOW  FALHOU EM (UTC)          MOTIVO',
-        'p1        pedido    1970-01-01 00:16:40.000  PermanentError: CEP inválido',
-        'p22       pedido    1970-01-01 00:16:41.000  PermanentError: CPF inválido',
+        'EXECUÇÃO  WORKFLOW  VERSÃO  FALHOU EM (UTC)          MOTIVO',
+        'p1        pedido    1       1970-01-01 00:16:40.000  PermanentError: CEP inválido',
+        'p22       pedido    1       1970-01-01 00:16:41.000  PermanentError: CPF inválido',
         '',
         '2 execuções em DEAD_LETTER. Use replay para devolver uma delas à fila.',
         '',
@@ -322,12 +413,12 @@ describe('dlq <banco>', () => {
 });
 
 describe('replay <banco> <execução>', () => {
-  it('devolve a execução à fila, pronta para o próximo worker', () => {
+  it('devolve a execução à fila e diz que versão o próximo worker precisa registrar', () => {
     deadLetter('p1');
     clock.freeze(60_000);
 
     expect(output('replay', file, 'p1')).toBe(
-      'A execução "p1" voltou à fila. O próximo worker livre a retoma, sem repetir os passos concluídos.\n',
+      'A execução "p1" voltou à fila. O próximo worker livre que registre a versão 1 de "pedido" a retoma, sem repetir os passos concluídos.\n',
     );
 
     expect(readHistory(store, 'p1').at(-1)).toBe('WORKFLOW_REQUEUED');
