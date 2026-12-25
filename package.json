@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Durable Execution Engine (DEE): workflows que sobrevivem a quedas de processo, em TypeScript + SQLite, 100% local.",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
