@@ -5,7 +5,12 @@ export type ExecutionEvent =
   | { readonly type: 'WORKFLOW_STARTED'; readonly payload: Payload }
   | { readonly type: 'STEP_STARTED'; readonly stepKey: string }
   | { readonly type: 'STEP_COMPLETED'; readonly stepKey: string; readonly payload: Payload }
-  | { readonly type: 'WORKFLOW_COMPLETED'; readonly payload: Payload };
+  | { readonly type: 'WORKFLOW_COMPLETED'; readonly payload: Payload }
+  // Gravados pela fila. O replay os ignora, mas eles ocupam posições no mesmo histórico.
+  | { readonly type: 'ATTEMPT_STARTED'; readonly payload: Payload }
+  | { readonly type: 'ATTEMPT_FAILED'; readonly payload: Payload }
+  | { readonly type: 'WORKFLOW_DEAD_LETTERED' }
+  | { readonly type: 'WORKFLOW_REQUEUED' };
 
 export interface NewExecution {
   readonly id: string;
@@ -37,7 +42,11 @@ export interface ExecutionStore {
   /**
    * Acrescenta um evento na posição `seq`, que deve ser a seguinte à última conhecida por quem chama.
    *
-   * @throws {HistoryConflictError} se a posição já foi ocupada ou se o passo já foi concluído. Nada é gravado.
+   * Se falhar, nada é gravado.
+   *
+   * @throws {HistoryConflictError} se a posição já foi ocupada ou se o passo já foi concluído.
+   * @throws {LeaseLostError} se a execução está com outro worker.
+   * @throws {StoreBusyError} se outra conexão não liberou o banco a tempo.
    */
   appendEvent(executionId: string, seq: number, event: ExecutionEvent): void;
 }

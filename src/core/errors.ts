@@ -33,6 +33,44 @@ export class HistoryConflictError extends Error {
   }
 }
 
+/**
+ * Lance em um passo para avisar que repetir não adianta, como em uma entrada inválida. O worker manda a execução
+ * direto para dead-letter. Se o workflow tem um caminho alternativo, devolva a falha como valor (ADR 0004).
+ */
+export class PermanentError extends Error {
+  override readonly name = 'PermanentError';
+}
+
+/** A execução está com outro worker, então quem chamou não pode gravar nela. */
+export class LeaseLostError extends Error {
+  override readonly name = 'LeaseLostError';
+
+  constructor(readonly executionId: string) {
+    super(`A execução "${executionId}" está com outro worker. Nada foi gravado.`);
+  }
+}
+
+/** O banco ficou ocupado além do tempo de espera. Não é uma falha da execução. */
+export class StoreBusyError extends Error {
+  override readonly name = 'StoreBusyError';
+
+  constructor(
+    readonly executionId: string,
+    options?: ErrorOptions,
+  ) {
+    super(`O banco está ocupado, e nada foi gravado na execução "${executionId}".`, options);
+  }
+}
+
+/** Só uma execução em `DEAD_LETTER` pode voltar à fila manualmente. */
+export class NotDeadLetteredError extends Error {
+  override readonly name = 'NotDeadLetteredError';
+
+  constructor(readonly executionId: string) {
+    super(`A execução "${executionId}" não está em dead-letter.`);
+  }
+}
+
 export class ExecutionNotFoundError extends Error {
   override readonly name = 'ExecutionNotFoundError';
 

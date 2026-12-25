@@ -1,6 +1,6 @@
 # ADR 0004: Contrato de execução dos passos
 
-- **Status:** aceito
+- **Status:** aceito, complementado pelo [ADR 0005](0005-worker-lease-and-retry-policy.md)
 - **Data:** 2026-12-25
 
 ## Contexto
@@ -98,12 +98,15 @@ síncrona, como o driver: quando o método retorna, a gravação já é durável
 
 - Cada passo custa duas gravações com `synchronous = FULL`, em vez de uma.
 - Se o retorno não for serializável, o erro só aparece **depois** do efeito colateral. O passo fica como
-  interrompido e se repete na próxima rodada, com a mesma chave.
-- Sem o lease do [ADR 0003](0003-lease-based-worker-and-retries.md), um processo ainda pode assumir uma execução
-  que outro está rodando. O histórico continua íntegro, mas `fn` pode rodar nos dois, com a mesma chave.
+  interrompido e se repete na próxima rodada, com a mesma chave. O worker não o repete sozinho: a execução vai para
+  `DEAD_LETTER` ([ADR 0005](0005-worker-lease-and-retry-policy.md)).
+- Duas chamadas diretas a `runExecution` podem rodar a mesma execução ao mesmo tempo. O histórico continua íntegro,
+  mas `fn` pode rodar nas duas, com a mesma chave. Entre workers, o lease do
+  [ADR 0003](0003-lease-based-worker-and-retries.md) impede isso enquanto não vence.
 - A chave de idempotência depende do ID da execução. Dois bancos que usem o mesmo ID próprio com o mesmo sistema
   externo geram a mesma chave. Com o UUID padrão, isso não acontece.
-- Um passo cuja `fn` nunca termina prende a rodada. Não há limite de tempo por passo.
+- Um passo cuja `fn` nunca termina prende uma chamada direta a `runExecution`. O worker abandona a rodada depois de um
+  tempo sem progresso ([ADR 0005](0005-worker-lease-and-retry-policy.md)).
 - Um passo sem `await` que também falha gera uma `unhandledRejection`, que por padrão encerra o processo do Node.
 - O motor não detecta outras fontes de não-determinismo, como `Date.now()` fora de um passo, a menos que elas
   mudem a sequência de passos.
