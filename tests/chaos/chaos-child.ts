@@ -4,7 +4,7 @@ import { createSqliteStore } from '../../src/store/sqlite-store.js';
 import { createWorker } from '../../src/worker/worker.js';
 import { Journal } from './evidence.js';
 import { observe } from './observe.js';
-import { createPedido } from './pedido.js';
+import { createPedido, type StepCall, type Version, type WaitCall } from './pedido.js';
 import { runAsChild } from './processes.js';
 import { createRandom } from './random.js';
 import { INJECTED_ERROR } from './verify.js';
@@ -13,6 +13,8 @@ export interface ChaosChildConfig {
   readonly databasePath: string;
   readonly journalPath: string;
   readonly seed: string;
+  /** As versões do workflow que este worker registra. */
+  readonly versions: readonly Version[];
   readonly leaseMs: number;
   /** Duração máxima de cada metade de um passo, antes e depois do efeito. */
   readonly maxPauseMs: number;
@@ -46,19 +48,18 @@ runAsChild(async (config: ChaosChildConfig) => {
     maybeStall();
   });
 
-  const pedido = createPedido(
-    async (call) => {
-      const started = observer.startedStep(call.executionId);
-      await sleep(random.between(0, maxPauseMs));
-      observer.recordEffect(call, started);
-      await sleep(random.between(0, maxPauseMs));
-      maybeStall();
-      if (random.chance(failureRate)) throw new InjectedError('falha provocada pelo teste');
-    },
-    (call) => journal.write({ type: 'wait', ...call, at: Date.now() }),
-  );
+  const effect = async (call: StepCall) => {
+    const started = observer.startedStep(call.executionId);
+    await sleep(random.between(0, maxPauseMs));
+    observer.recordEffect(call, started);
+    await sleep(random.between(0, maxPauseMs));
+    maybeStall();
+    if (random.chance(failureRate)) throw new InjectedError('falha provocada pelo teste');
+  };
+  const onWait = (call: WaitCall) => journal.write({ type: 'wait', ...call, at: Date.now() });
+  const workflows = config.versions.map((version) => createPedido(effect, onWait, version));
 
-  const worker = createWorker(observer.queue, [pedido], {
+  const worker = createWorker(observer.queue, workflows, {
     leaseMs,
     baseDelayMs: 50,
     pollIntervalMs: 20,

@@ -13,7 +13,7 @@ describe('createSqliteStore', () => {
   beforeEach(() => {
     db = openDatabase(':memory:');
     store = createSqliteStore(db, { now: () => 1_000 });
-    store.createExecution({ id: 'exec-1', workflowName: 'pedido', input: '{"id":"42"}' });
+    store.createExecution({ id: 'exec-1', workflowName: 'pedido', workflowVersion: 1, input: '{"id":"42"}' });
   });
 
   afterEach(() => {
@@ -31,6 +31,7 @@ describe('createSqliteStore', () => {
 
     expect(store.loadExecution('exec-1')).toEqual({
       workflowName: 'pedido',
+      workflowVersion: 1,
       events: [
         { type: 'WORKFLOW_STARTED', payload: '{"id":"42"}' },
         { type: 'STEP_STARTED', stepKey: 'a' },
@@ -41,7 +42,7 @@ describe('createSqliteStore', () => {
   });
 
   it('não mistura eventos de execuções diferentes', () => {
-    store.createExecution({ id: 'exec-2', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'exec-2', workflowName: 'pedido', workflowVersion: 1, input: null });
     store.appendEvent('exec-2', 2, { type: 'STEP_STARTED', stepKey: 'b' });
 
     expect(store.loadExecution('exec-1')?.events).toHaveLength(1);
@@ -54,11 +55,12 @@ describe('createSqliteStore', () => {
   });
 
   it('recusa um ID já usado e preserva a execução original', () => {
-    expect(() => store.createExecution({ id: 'exec-1', workflowName: 'outro', input: null })).toThrow(
+    expect(() => store.createExecution({ id: 'exec-1', workflowName: 'outro', workflowVersion: 1, input: null })).toThrow(
       expect.objectContaining({ name: 'ExecutionAlreadyExistsError', executionId: 'exec-1' }),
     );
     expect(store.loadExecution('exec-1')).toEqual({
       workflowName: 'pedido',
+      workflowVersion: 1,
       events: [{ type: 'WORKFLOW_STARTED', payload: '{"id":"42"}' }],
     });
   });
@@ -132,7 +134,7 @@ describe('versão do schema', () => {
 
   it('abre um banco já criado sem perder dados', () => {
     const first = open();
-    createSqliteStore(first).createExecution({ id: 'exec-1', workflowName: 'pedido', input: null });
+    createSqliteStore(first).createExecution({ id: 'exec-1', workflowName: 'pedido', workflowVersion: 1, input: null });
     first.close();
 
     expect(createSqliteStore(open()).loadExecution('exec-1')?.workflowName).toBe('pedido');
@@ -150,7 +152,7 @@ describe('versão do schema', () => {
       return version;
     });
 
-    createSqliteStore(first).createExecution({ id: 'exec-1', workflowName: 'pedido', input: null });
+    createSqliteStore(first).createExecution({ id: 'exec-1', workflowName: 'pedido', workflowVersion: 1, input: null });
 
     expect(createSqliteStore(second).loadExecution('exec-1')?.workflowName).toBe('pedido');
   });

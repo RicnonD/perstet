@@ -91,3 +91,24 @@ describe('examples/espera.ts', () => {
     expect(timeline).toMatch(/WAIT_COMPLETED +separacao/);
   }, 20_000);
 });
+
+describe('examples/versoes.ts', () => {
+  it('o pedido antigo espera um worker que conheça a versão dele e termina nela', () => {
+    const lines = runExample('versoes').split('\n');
+
+    expect(lines.filter((line) => line.startsWith('['))).toEqual([
+      '[versão 1] reservar: teclado',
+      '[versão 2] conferir: monitor em estoque',
+      '[versão 2] reservar: monitor',
+      '[versão 2] enviar: monitor',
+      '[versão 1] enviar: teclado',
+    ]);
+    const waiting = lines.findIndex((line) => line.includes('pedido-1 ainda está na fila'));
+    expect(waiting).toBeGreaterThan(lines.indexOf('[versão 2] enviar: monitor'));
+    expect(waiting).toBeLessThan(lines.indexOf('[versão 1] enviar: teclado'));
+
+    const listing = perstet('inspect', join(directory, 'examples/versoes.db'));
+    expect(listing).toMatch(/^pedido +1 +0 +0 +0 +0 +1 +-$/m);
+    expect(listing).toMatch(/^pedido +2 +0 +0 +0 +0 +1 +-$/m);
+  });
+});

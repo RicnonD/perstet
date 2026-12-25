@@ -1,6 +1,6 @@
 # ADR 0008: Espera durável por tempo e por sinal
 
-- **Status:** aceito
+- **Status:** aceito, complementado pelo [ADR 0009](0009-workflow-versioning.md)
 - **Data:** 2026-12-25
 
 ## Contexto

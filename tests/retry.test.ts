@@ -9,7 +9,7 @@ import { ManualClock } from './support/clock.js';
 import { readHistory } from './support/history.js';
 
 const LEASE_MS = 30_000;
-const options = { workflowNames: ['pedido'], leaseMs: LEASE_MS, maxAttempts: 3 };
+const options = { workflows: [{ name: 'pedido', version: 1 }], leaseMs: LEASE_MS, maxAttempts: 3 };
 const failure = { name: 'Error', message: 'API fora do ar' };
 
 let clock: ManualClock;
@@ -20,7 +20,7 @@ beforeEach(() => {
   clock = new ManualClock();
   db = openDatabase(':memory:');
   store = createSqliteStore(db, { now: clock.now });
-  store.createExecution({ id: 'exec-1', workflowName: 'pedido', input: null });
+  store.createExecution({ id: 'exec-1', workflowName: 'pedido', workflowVersion: 1, input: null });
 });
 
 afterEach(() => {
@@ -51,7 +51,7 @@ describe('nova tentativa', () => {
   it('não é ultrapassada por execuções criadas depois da hora marcada', () => {
     acquire().retryIn(5_000, failure);
     clock.freeze(5_001);
-    store.createExecution({ id: 'nova', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'nova', workflowName: 'pedido', workflowVersion: 1, input: null });
 
     expect(acquire().executionId).toBe('exec-1');
     expect(acquire().executionId).toBe('nova');
@@ -117,7 +117,7 @@ describe('dead-letter', () => {
       acquire();
       clock.freeze(LEASE_MS);
     }
-    store.createExecution({ id: 'exec-2', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'exec-2', workflowName: 'pedido', workflowVersion: 1, input: null });
 
     expect(acquire().executionId).toBe('exec-2');
   });
@@ -191,7 +191,7 @@ describe('banco ocupado', () => {
     ['devolver', (lease) => lease.release()],
   ])('%s falha com StoreBusyError, distinto de um erro do workflow, e pode ser repetido', (_name, operation) => {
     const busyStore = createSqliteStore(busy, { now: clock.now });
-    busyStore.createExecution({ id: 'exec-1', workflowName: 'pedido', input: null });
+    busyStore.createExecution({ id: 'exec-1', workflowName: 'pedido', workflowVersion: 1, input: null });
     const lease = busyStore.acquire(options) as Lease;
 
     holder.exec('BEGIN IMMEDIATE');

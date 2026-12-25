@@ -77,6 +77,17 @@ const MIGRATIONS: readonly string[] = [
   CREATE TRIGGER signals_reject_delete BEFORE DELETE ON signals
     BEGIN SELECT RAISE(ABORT, 'signals é append-only'); END;
   `,
+  `
+  -- A mudança de nome é uma proteção (ADR 0009). Um worker da versão 3 que já esteja com o banco aberto filtra a fila por
+  -- workflow_name, sem olhar a versão. Sem esta coluna, a consulta dele falha em vez de entregar o que ele não conhece.
+  ALTER TABLE executions RENAME COLUMN workflow_name TO workflow;
+  -- As execuções que já existem nasceram do código sem versão declarada, que equivale à 1.
+  ALTER TABLE executions ADD COLUMN workflow_version INTEGER NOT NULL DEFAULT 1 CHECK (workflow_version >= 1);
+
+  -- Cada worker busca só as versões que conhece. As outras, por mais que se acumulem, ficam fora do caminho.
+  DROP INDEX executions_pending;
+  CREATE INDEX executions_ready ON executions (workflow, workflow_version, next_attempt_at) WHERE status = 'PENDING';
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

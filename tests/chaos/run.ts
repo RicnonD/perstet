@@ -18,7 +18,7 @@ import {
   type SignalEntry,
   type WorkerExit,
 } from './evidence.js';
-import { createPedido, type PedidoInput, SIGNAL_KEY } from './pedido.js';
+import { createPedido, type PedidoInput, SIGNAL_KEY, type Version } from './pedido.js';
 import { ChildProcesses, type RunningChild } from './processes.js';
 import { createRandom, type Random } from './random.js';
 import { isExpectedExit, type Verdict, verify } from './verify.js';
@@ -40,16 +40,25 @@ export interface ChaosResult extends Verdict {
 
 export const WORKERS = 5;
 export const LEASE_MS = 600;
-/** Execuções à espera de um worker. Mantém todos ocupados sem acumular trabalho para o fim. */
-const BACKLOG = 2 * WORKERS;
+/** Execuções à espera de um worker, por versão. Mantém todos ocupados sem acumular trabalho para o fim. */
+const BACKLOG: Readonly<Record<Version, number>> = { 1: 2 * WORKERS, 2: WORKERS };
+/** O que cada worker registra antes da atualização: ninguém conhece a versão 2, e as execuções dela ficam na fila. */
+const BEFORE_DEPLOY: readonly Version[] = [1];
+/** E depois. O primeiro nunca é atualizado, e os dois últimos já não têm o código antigo. */
+const AFTER_DEPLOY: readonly (readonly Version[])[] = [[1], [1, 2], [2, 1], [2], [2]];
+/** Quando a atualização acontece, em fração da duração do teste. */
+const DEPLOY_AT = 0.25;
 const DRAIN_LIMIT_MS = 30_000;
 const TICK_MS = 20;
 const PROGRESS_INTERVAL_MS = 10_000;
 
-/** Roda workers em processos próprios, mata um deles a todo momento e confere o que sobrou. */
+/**
+ * Roda workers em processos próprios, mata um deles a todo momento e confere o que sobrou. No meio do caminho, simula uma
+ * atualização: quase todos os workers são trocados por outros, que conhecem outras versões do workflow.
+ */
 export async function runChaos({ seed, seconds, signal, onProgress }: ChaosOptions): Promise<ChaosResult> {
   // Sequências separadas: o ritmo de uma não muda os sorteios da outra.
-  const orders = createRandom(`${seed}/pedidos`);
+  const orders = { 1: createRandom(`${seed}/pedidos/1`), 2: createRandom(`${seed}/pedidos/2`) };
   const crashes = createRandom(`${seed}/quedas`);
   const compiled = compileTests();
   const directory = mkdtempSync(join(tmpdir(), 'dee-chaos-'));
@@ -62,27 +71,37 @@ export async function runChaos({ seed, seconds, signal, onProgress }: ChaosOptio
     const countPending = db.prepare<[], number>("SELECT count(*) FROM executions WHERE status = 'PENDING'").pluck();
     // Quem está suspenso não ocupa um worker, então não conta como trabalho à espera.
     const countReady = db
-      .prepare<[], number>("SELECT count(*) FROM executions WHERE status = 'PENDING' AND wait_key IS NULL")
+      .prepare<[Version], number>(
+        "SELECT count(*) FROM executions WHERE status = 'PENDING' AND wait_key IS NULL AND workflow_version = ?",
+      )
       .pluck();
-    const pedido = createPedido(() => {});
-    const approver = new Approver(db, store, orders);
+    const approver = new Approver(db, store);
 
     const inputs: PedidoInput[] = [];
+    const queues = ([1, 2] as const).map((version) => {
+      const pedido = createPedido(() => {}, () => {}, version);
+      const random = orders[version];
+      let created = 0;
+      return () => {
+        for (let ready = countReady.get(version) ?? 0; ready < BACKLOG[version]; ready++) {
+          const input = {
+            id: `pedido-v${version}-${++created}`,
+            versao: version,
+            valor: Math.floor(random.between(1, 1_000)),
+            esperas: {
+              separacaoMs: Math.floor(random.between(0, 300)),
+              // Longo o bastante para um worker ocupado chegar antes do prazo depois de um sinal.
+              prazoMs: Math.floor(random.between(300, 1_500)),
+            },
+          };
+          startExecution(store, pedido, input, { executionId: input.id });
+          inputs.push(input);
+          approver.plan(input.id, random);
+        }
+      };
+    });
     const fillQueue = () => {
-      for (let ready = countReady.get() ?? 0; ready < BACKLOG; ready++) {
-        const input = {
-          id: `pedido-${inputs.length + 1}`,
-          valor: Math.floor(orders.between(1, 1_000)),
-          esperas: {
-            separacaoMs: Math.floor(orders.between(0, 300)),
-            // Longo o bastante para um worker ocupado chegar antes do prazo depois de um sinal.
-            prazoMs: Math.floor(orders.between(300, 1_500)),
-          },
-        };
-        startExecution(store, pedido, input, { executionId: input.id });
-        inputs.push(input);
-        approver.plan(input.id);
-      }
+      for (const fill of queues) fill();
     };
 
     fillQueue();
@@ -99,6 +118,10 @@ export async function runChaos({ seed, seconds, signal, onProgress }: ChaosOptio
       await sleep(TICK_MS, undefined, { signal });
       fillQueue();
       approver.tick();
+      if (!workers.deployed && elapsedMs() >= DEPLOY_AT * seconds * 1_000) {
+        kills += workers.deploy();
+        onProgress(`${Math.round(elapsedMs() / 1_000)} s: workers atualizados, com a versão 2 do workflow`);
+      }
       if (elapsedMs() >= nextKillAt) {
         if (workers.kill(Math.floor(crashes.between(0, WORKERS)))) kills++;
         nextKillAt = elapsedMs() + nextKillDelay();
@@ -139,14 +162,12 @@ interface SignalPlan {
 class Approver {
   readonly journal: SignalEntry[] = [];
   readonly #store: ExecutionStore;
-  readonly #random: Random;
   readonly #selectWaiting: () => { readonly id: string; readonly until: number }[];
   readonly #plans = new Map<string, SignalPlan>();
   #scheduled: { readonly executionId: string; readonly at: number; readonly repeated: boolean }[] = [];
 
-  constructor(db: SqliteDatabase, store: ExecutionStore, random: Random) {
+  constructor(db: SqliteDatabase, store: ExecutionStore) {
     this.#store = store;
-    this.#random = random;
     const select = db.prepare<[string], { id: string; until: number }>(
       'SELECT id, next_attempt_at AS until FROM executions WHERE wait_key = ?',
     );
@@ -157,10 +178,10 @@ class Approver {
    * Sorteia o que fazer com um pedido novo. Um em cada cinco fica sem resposta. Todos os sorteios saem aqui, e não na
    * hora do envio, para que a semente os repita qualquer que seja a velocidade dos workers.
    */
-  plan(executionId: string): void {
-    const draw = this.#random.next();
-    const deadlineOffset = Math.floor(this.#random.between(-40, 20));
-    const repeated = this.#random.chance(1 / 3);
+  plan(executionId: string, random: Random): void {
+    const draw = random.next();
+    const deadlineOffset = Math.floor(random.between(-40, 20));
+    const repeated = random.chance(1 / 3);
     if (draw < 0.25) this.#send(executionId, repeated);
     else if (draw < 0.6) this.#plans.set(executionId, { when: 'on-wait', repeated });
     else if (draw < 0.8) this.#plans.set(executionId, { when: deadlineOffset, repeated });
@@ -211,6 +232,7 @@ class WorkerPool {
   readonly #running: RunningChild[] = [];
   readonly #journalPaths: string[] = [];
   #stopping = false;
+  #deployed = false;
 
   constructor(scriptPath: string, directory: string, seed: string) {
     this.#scriptPath = scriptPath;
@@ -221,6 +243,16 @@ class WorkerPool {
 
   start(): void {
     for (let slot = 0; slot < WORKERS; slot++) this.#startWorker(slot);
+  }
+
+  get deployed(): boolean {
+    return this.#deployed;
+  }
+
+  /** Mata os workers que mudam de versão. Os substitutos já nascem atualizados. Devolve quantos matou. */
+  deploy(): number {
+    this.#deployed = true;
+    return AFTER_DEPLOY.filter((versions, slot) => versions.join() !== BEFORE_DEPLOY.join() && this.kill(slot)).length;
   }
 
   /** Devolve `false` se o processo já tinha terminado. */
@@ -247,6 +279,7 @@ class WorkerPool {
       databasePath: this.databasePath,
       journalPath,
       seed: `${this.#seed}/${worker}`,
+      versions: this.#deployed ? (AFTER_DEPLOY[slot] ?? BEFORE_DEPLOY) : BEFORE_DEPLOY,
       leaseMs: LEASE_MS,
       maxPauseMs: 30,
       stallRate: 0.02,

@@ -8,6 +8,11 @@ import type { AttemptFailed, AttemptStarted, Failure } from '../worker/queue.js'
 /** Tamanho a partir do qual payloads e mensagens de erro são cortados. */
 const MAX_TEXT = 200;
 const STATUSES = ['PENDING', 'COMPLETED', 'DEAD_LETTER'] as const;
+/**
+ * Tempo na fila a partir do qual uma versão sem nada em andamento é citada como parada. Um worker livre consulta a fila a
+ * cada segundo, por padrão, então 1 minuto não é uma demora normal.
+ */
+const STALLED_AFTER_MS = 60_000;
 
 export function formatExecutions(executions: readonly ExecutionSummary[], now: number): string {
   if (executions.length === 0) return 'Nenhuma execução neste banco.';
@@ -17,29 +22,122 @@ export function formatExecutions(executions: readonly ExecutionSummary[], now: n
     count: executions.filter((execution) => execution.status === status).length,
   }));
   const summary = totals.filter(({ count }) => count > 0).map(({ status, count }) => `${count} ${status}`);
+  const versions = summarizeVersions(executions, now);
   return [
     ...formatTable([
-      ['EXECUÇÃO', 'WORKFLOW', 'CRIADA EM (UTC)', 'ESTADO'],
+      ['EXECUÇÃO', 'WORKFLOW', 'VERSÃO', 'CRIADA EM (UTC)', 'ESTADO'],
       ...executions.map((execution) => [
         escapeControl(execution.id),
         escapeControl(execution.workflowName),
+        String(execution.workflowVersion),
         formatTime(execution.createdAt),
         formatStatus(execution, now),
       ]),
     ]),
     '',
+    ...formatVersions(versions),
+    '',
     `${plural(executions.length, 'execução', 'execuções')}: ${summary.join(', ')}.`,
+    ...formatStalled(versions, now),
   ].join('\n');
+}
+
+/** As execuções de uma versão de um workflow, contadas pelo que falta para cada uma andar. */
+interface VersionSummary {
+  readonly workflowName: string;
+  readonly version: number;
+  ready: number;
+  running: number;
+  waiting: number;
+  deadLetter: number;
+  completed: number;
+  /** Desde quando a mais antiga da fila está pronta. Ausente se a fila está vazia. */
+  readySince?: number;
+}
+
+function summarizeVersions(executions: readonly ExecutionSummary[], now: number): VersionSummary[] {
+  const summaries = new Map<string, VersionSummary>();
+  for (const execution of executions) {
+    const { workflowName, workflowVersion: version, status, leaseExpiresAt } = execution;
+    const key = JSON.stringify([workflowName, version]);
+    const summary = summaries.get(key) ?? {
+      workflowName,
+      version,
+      ready: 0,
+      running: 0,
+      waiting: 0,
+      deadLetter: 0,
+      completed: 0,
+    };
+    summaries.set(key, summary);
+
+    const since = readySince(execution, now);
+    if (status === 'COMPLETED') summary.completed++;
+    else if (status === 'DEAD_LETTER') summary.deadLetter++;
+    else if (since !== undefined) {
+      summary.ready++;
+      summary.readySince = Math.min(summary.readySince ?? since, since);
+    } else if (leaseExpiresAt !== null) summary.running++;
+    else summary.waiting++;
+  }
+  return [...summaries.values()].sort(
+    (a, b) => compareText(a.workflowName, b.workflowName) || a.version - b.version,
+  );
+}
+
+/**
+ * Desde quando qualquer worker poderia pegar a execução, ou `undefined` se ela não está pronta. Se o dono parou de renovar
+ * o lease, conta do vencimento: até ali, ela estava em andamento.
+ */
+function readySince({ status, nextAttemptAt, leaseExpiresAt }: ExecutionSummary, now: number): number | undefined {
+  if (status !== 'PENDING') return undefined;
+  const since = leaseExpiresAt ?? nextAttemptAt;
+  return since <= now ? since : undefined;
+}
+
+function formatVersions(versions: readonly VersionSummary[]): string[] {
+  return formatTable([
+    ['WORKFLOW', 'VERSÃO', 'NA FILA', 'EM ANDAMENTO', 'À ESPERA', 'DEAD_LETTER', 'COMPLETED', 'NA FILA DESDE (UTC)'],
+    ...versions.map(({ workflowName, version, ready, running, waiting, deadLetter, completed, readySince: since }) => [
+      escapeControl(workflowName),
+      ...[version, ready, running, waiting, deadLetter, completed].map(String),
+      since === undefined ? '-' : formatTime(since),
+    ]),
+  ]);
+}
+
+/**
+ * É um indício, e não uma prova: o banco não sabe quais workers estão no ar nem o que registram. Com algo da mesma versão
+ * em andamento, algum worker a conhece, e a fila só está cheia.
+ */
+function formatStalled(versions: readonly VersionSummary[], now: number): string[] {
+  const stalled = versions.flatMap(({ workflowName, version, ready, running, readySince: since }) => {
+    if (since === undefined || running > 0 || now - since < STALLED_AFTER_MS) return [];
+    return [`  ${escapeControl(workflowName)}, versão ${version}: ${ready} na fila, a mais antiga desde ${formatTime(since)}`];
+  });
+  if (stalled.length === 0) return [];
+  return [
+    '',
+    'Atenção: há execuções prontas há 1 minuto ou mais, e nenhuma da mesma versão está em andamento.',
+    ...stalled,
+    'Um worker livre pegaria cada uma em cerca de 1 segundo. Confira se há algum rodando e se ele registra essas versões.',
+  ];
+}
+
+/** Ordem fixa, que não depende do idioma da máquina. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : Number(a > b);
 }
 
 export function formatDeadLetters(deadLetters: readonly DeadLetter[]): string {
   if (deadLetters.length === 0) return 'Nenhuma execução em DEAD_LETTER.';
   return [
     ...formatTable([
-      ['EXECUÇÃO', 'WORKFLOW', 'FALHOU EM (UTC)', 'MOTIVO'],
-      ...deadLetters.map(({ id, workflowName, failedAt, failure }) => [
+      ['EXECUÇÃO', 'WORKFLOW', 'VERSÃO', 'FALHOU EM (UTC)', 'MOTIVO'],
+      ...deadLetters.map(({ id, workflowName, workflowVersion, failedAt, failure }) => [
         escapeControl(id),
         escapeControl(workflowName),
+        String(workflowVersion),
         formatTime(failedAt),
         formatFailure(failure, clip),
       ]),
@@ -66,7 +164,7 @@ export function formatDetails(execution: ExecutionDetails, { now, full }: Detail
   const unfinishedSteps = startedSteps.size - completedSteps;
 
   const fields = [
-    ['Workflow', escapeControl(execution.workflowName)],
+    ['Workflow', `${escapeControl(execution.workflowName)}, versão ${execution.workflowVersion}`],
     ['Estado', formatStatus(execution, now)],
     ['Criada em', formatTime(execution.createdAt)],
     ['Tentativas', count('ATTEMPT_STARTED') + (failures > 0 ? `, com ${plural(failures, 'falha', 'falhas')}` : '')],
@@ -165,18 +263,21 @@ function formatLimit(until: number | null): string {
   return until === null ? 'sem prazo' : `até ${formatTime(until)}`;
 }
 
-function formatStatus({ status, nextAttemptAt, leaseExpiresAt, wait }: ExecutionSummary, now: number): string {
+function formatStatus(execution: ExecutionSummary, now: number): string {
+  const { status, nextAttemptAt, leaseExpiresAt, wait } = execution;
   if (status !== 'PENDING') return status;
-  if (leaseExpiresAt !== null) {
-    return leaseExpiresAt > now ? 'PENDING: em andamento' : 'PENDING: lease vencido, à espera de outro worker';
+  const since = readySince(execution, now);
+  if (since !== undefined) {
+    if (leaseExpiresAt === null) return `PENDING: na fila desde ${formatTime(since)}`;
+    return `PENDING: lease vencido em ${formatTime(since)}, à espera de outro worker`;
   }
-  // Vencido o prazo, ela só espera um worker livre, como qualquer outra da fila.
-  if (wait !== null && nextAttemptAt > now) {
+  if (leaseExpiresAt !== null) return 'PENDING: em andamento';
+  if (wait !== null) {
     const key = `"${escapeControl(wait.key)}"`;
     if (wait.kind === 'sleep') return `PENDING: espera ${key} ${formatLimit(wait.until)}`;
     return `PENDING: espera o sinal ${key}${wait.until === null ? ',' : ''} ${formatLimit(wait.until)}`;
   }
-  return nextAttemptAt > now ? `PENDING: nova tentativa em ${formatTime(nextAttemptAt)}` : 'PENDING: na fila';
+  return `PENDING: nova tentativa em ${formatTime(nextAttemptAt)}`;
 }
 
 function formatFailure({ name, message, cause }: Failure, show: ShowText): string {

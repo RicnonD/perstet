@@ -85,7 +85,7 @@ it('consultas e replay com workers gravando não falham nem atrapalham os worker
   };
   start('devolvida');
   store
-    .acquire({ workflowNames: ['pedido'], leaseMs: 60_000, maxAttempts: 10 })
+    .acquire({ workflows: [{ name: 'pedido', version: 1 }], leaseMs: 60_000, maxAttempts: 10 })
     ?.deadLetter({ name: 'Error', message: 'motivo original' });
 
   const journals = [1, 2, 3].map((worker) => join(directory, `ativo-${worker}.ndjson`));
@@ -94,6 +94,7 @@ it('consultas e replay com workers gravando não falham nem atrapalham os worker
       databasePath: path,
       journalPath,
       seed: `ativo/${index}`,
+      versions: [1],
       leaseMs: 30_000,
       maxPauseMs: 3,
       stallRate: 0,

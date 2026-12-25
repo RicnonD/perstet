@@ -176,7 +176,7 @@ describe('durante a espera', () => {
 describe('quedas em volta da espera', () => {
   const LEASE_MS = 30 * SECOND;
   const crashed = () => {
-    const lease = store.acquire({ workflowNames: ['pedido'], leaseMs: LEASE_MS, maxAttempts: 10 });
+    const lease = store.acquire({ workflows: [{ name: 'pedido', version: 1 }], leaseMs: LEASE_MS, maxAttempts: 10 });
     if (lease === undefined) throw new Error('Nenhuma execução disponível.');
     return lease.store;
   };

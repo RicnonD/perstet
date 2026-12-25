@@ -90,6 +90,13 @@ npm run example:espera
 npm run cli -- inspect examples/espera.db pedido-1
 ```
 
+No quarto, o código muda com um pedido em andamento: o antigo termina no código antigo, e o novo já nasce no novo.
+
+```sh
+npm run example:versoes
+npm run cli -- inspect examples/versoes.db
+```
+
 Esses comandos já compilam o projeto. Para só compilar, use `npm run build`.
 
 **Use `npm run cli`, e não `npx perstet`.** O pacote não está publicado no npm. O `npm run` só roda o código desta pasta,
@@ -165,11 +172,54 @@ sendSignal(store, 'pedido-1042', 'aprovacao', { por: 'Ana' });
   da execução use.
 - **O valor do sinal vem de fora.** O motor garante que é JSON, mas não que tem o formato esperado. Confira antes de usar.
 
+### Versões
+
+Uma execução termina na versão do código em que nasceu. Para mudar os passos de um workflow com execuções em andamento,
+declare uma versão nova e mantenha a antiga no worker:
+
+```ts
+// O código que já estava no ar. Sem versão declarada, vale a 1.
+const pedidoV1 = workflow('pedido', async ({ step }, { item }: PedidoInput) => {
+  await step('reservar', () => estoque.reservar(item));
+  await step('enviar', () => entregas.agendar(item));
+});
+
+const pedido = workflow(
+  'pedido',
+  async ({ step }, { item }: PedidoInput) => {
+    await step('conferir', () => estoque.conferir(item));
+    await step('reservar', () => estoque.reservar(item));
+    await step('enviar', () => entregas.agendar(item));
+  },
+  { version: 2 },
+);
+
+createWorker(store, [pedido, pedidoV1]);
+```
+
+| Mudança | Versão nova? |
+|---|---|
+| Acrescentar, remover, renomear, trocar de lugar ou trocar o tipo de um passo ou de uma espera | Sim |
+| Mudar uma condição que decide quais passos rodam | Sim |
+| Mudar o formato da entrada ou do que um passo devolve | Sim. Quem está no meio do caminho tem o formato antigo gravado |
+| Corrigir o que um passo faz por dentro, com o mesmo formato de resultado | Não |
+| Mudar a duração de uma espera | Não. Quem já está esperando mantém a hora gravada |
+
+- **Para consertar uma execução em `DEAD_LETTER`, corrija o passo na versão em que ela nasceu** e use `replay`. Uma versão nova
+  não a alcança.
+- **Atualize primeiro os workers, com as duas versões, e depois quem cria execuções.** Na ordem contrária nada se perde: as
+  execuções novas esperam na fila.
+- **Um worker nunca pega uma versão que não registrou.** Ela fica na fila, sem gastar tentativas, até aparecer um que a
+  conheça.
+- **Apague a versão antiga quando `inspect` não mostrar mais nada dela** na fila, em andamento, à espera ou em `DEAD_LETTER`.
+- **O motor não percebe todo esquecimento.** Se a sequência de passos muda e a versão não, a execução vai para `DEAD_LETTER`. Se
+  muda só o formato de um resultado, ele não tem como saber.
+
 ## CLI
 
 | Comando | O que faz |
 |---|---|
-| `npm run cli -- inspect <banco>` | Lista as execuções e o que falta para cada uma andar |
+| `npm run cli -- inspect <banco>` | Lista as execuções, o que falta para cada uma andar e um resumo por versão |
 | `npm run cli -- inspect <banco> <execução>` | Mostra a linha do tempo de uma execução |
 | `npm run cli -- dlq <banco>` | Lista as execuções em `DEAD_LETTER` e o motivo |
 | `npm run cli -- replay <banco> <execução>` | Devolve à fila uma execução em `DEAD_LETTER` |
@@ -185,6 +235,21 @@ No PowerShell, escreva o `--` entre aspas quando usar `--full`. Sem elas, o Powe
 ```sh
 npm run cli '--' inspect examples/simples.db pedido-2 --full
 ```
+
+`inspect` avisa quando há execuções prontas há 1 minuto ou mais e nenhuma da mesma versão está em andamento:
+
+```text
+WORKFLOW  VERSÃO  NA FILA  EM ANDAMENTO  À ESPERA  DEAD_LETTER  COMPLETED  NA FILA DESDE (UTC)
+pedido    1       1        0             0         0            0          2026-12-25 20:17:06.091
+pedido    2       0        0             1         0            0          -
+
+Atenção: há execuções prontas há 1 minuto ou mais, e nenhuma da mesma versão está em andamento.
+  pedido, versão 1: 1 na fila, a mais antiga desde 2026-12-25 20:17:06.091
+Um worker livre pegaria cada uma em cerca de 1 segundo. Confira se há algum rodando e se ele registra essas versões.
+```
+
+O aviso é um indício, porque o banco não sabe quais workers estão no ar. Eles também podem estar ocupados com outras
+execuções.
 
 `replay` só aceita uma execução em `DEAD_LETTER`. Uma execução concluída, na fila ou em andamento é recusada, sem mudar nada.
 
@@ -211,7 +276,9 @@ O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2
 | Espera por tempo ou sinal | Nunca acaba antes da hora, mesmo com quedas, e não ocupa worker. |
 | Sinal aceito | É entregue à espera da sua chave uma única vez, mesmo que o worker caia ou só volte depois do prazo. |
 | Erro permanente ou tentativas esgotadas | A execução vai para `DEAD_LETTER` e espera um replay manual. |
-| Código do workflow mudou a ordem ou o nome dos passos ou das esperas | A execução vai para `DEAD_LETTER`, sem misturar resultados. |
+| Código mudou, com uma versão nova declarada | Cada execução termina na versão em que nasceu. |
+| Nenhum worker conhece a versão da execução | Ela espera na fila, sem gastar tentativas. |
+| Código mudou a ordem ou o nome dos passos ou das esperas, sem versão nova | A execução vai para `DEAD_LETTER`, sem misturar resultados. |
 
 ## Limites
 
@@ -230,9 +297,10 @@ O que ainda não foi provado:
 O que faz parte do desenho:
 
 - **Cada worker roda uma execução por vez,** e cada execução tem um só dono por vez. Mais paralelismo exige mais workers.
-- **Os workers precisam ser atualizados juntos.** Um worker com código antigo pode mandar para `DEAD_LETTER` uma execução
-  iniciada pelo código novo. Ainda não há versionamento de workflows, e isso pesa mais em esperas longas: quem espera por
-  dias vai acordar com o código que estiver instalado.
+- **Declarar a versão é responsabilidade de quem escreve o workflow,** e o código antigo precisa ficar no projeto enquanto
+  houver execuções dele.
+- **Ao atualizar a própria biblioteca, pare antes os workers da anterior.** Se um deles ficar rodando, ele termina o que tem em
+  mãos, não pega mais nada e repete um erro a cada segundo até alguém o parar.
 - **Uma espera pode acabar um pouco depois da hora.** Um worker ocioso consulta a fila a cada segundo, por padrão, e um
   ocupado termina antes o que está fazendo. A hora é a do relógio do sistema, então adiantá-lo encurta a espera.
 - **Quem grava no banco pode enviar sinais.** Não há autenticação.
@@ -259,33 +327,38 @@ A única dependência de produção é o `better-sqlite3`. As decisões, com as 
 - [0006: Testes de queda e de caos com processos reais](docs/adr/0006-crash-and-chaos-testing.md)
 - [0007: CLI, leitura sem alterar o banco e build](docs/adr/0007-cli-read-only-access-and-build.md)
 - [0008: Espera durável por tempo e por sinal](docs/adr/0008-durable-waits.md)
+- [0009: Versionamento de workflows](docs/adr/0009-workflow-versioning.md)
 
 ## Teste de caos
 
 `npm run test:chaos` roda cinco workers em processos próprios, mata um deles a todo momento e trava outros por mais tempo
-que o lease. Cada pedido também passa por duas esperas, e o teste envia sinais antes, durante e depois da hora. No fim,
-confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma rodada real de 60 s, com a
+que o lease. Cada pedido também passa por duas esperas, e o teste envia sinais antes, durante e depois da hora. No meio do
+caminho, o código é atualizado: parte dos workers passa a conhecer a versão nova, e parte continua só com a antiga. No fim, o
+teste confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma rodada real de 60 s, com a
 semente 2026 e lease de 600 ms:
 
 ```text
-  Execuções concluídas                           911 de 911
-  Passos concluídos                              2733
-  Efeitos disparados                             2917
-  Passos com efeito repetido                     176
-  Workers mortos com SIGKILL                     124
-  Leases vencidos (quedas e travamentos)         210
-  Workers vivos barrados por perder o lease      88
-  Falhas provocadas nos passos                   87
-  Efeitos atrasados de quem perdeu o lease       0
-  Execuções suspensas em uma espera              1471
-  Esperas interrompidas por queda ou travamento  93
-  Execuções acordadas por um sinal               296
-  Sinais que chegaram antes da espera            251
-  Esperas encerradas pelo prazo                  281
-  Sinais repetidos, descartados                  202
-  Sinais recusados por atraso                    131
-  Avisos de banco ocupado                        0
-  Tempo para esvaziar a fila no fim              1.4 s
+  Execuções concluídas                            1234 de 1234
+  Passos concluídos                               3702
+  Efeitos disparados                              3900
+  Passos com efeito repetido                      189
+  Workers mortos com SIGKILL                      132
+  Leases vencidos (quedas e travamentos)          240
+  Workers vivos barrados por perder o lease       110
+  Falhas provocadas nos passos                    98
+  Efeitos atrasados de quem perdeu o lease        0
+  Execuções suspensas em uma espera               2066
+  Esperas interrompidas por queda ou travamento   115
+  Execuções acordadas por um sinal                392
+  Sinais que chegaram antes da espera             311
+  Esperas encerradas pelo prazo                   377
+  Sinais repetidos, descartados                   287
+  Sinais recusados por atraso                     174
+  Execuções concluídas na versão nova             407
+  Deixadas na fila por quem não conhece a versão  828
+  Passaram por workers de versões diferentes      568
+  Avisos de banco ocupado                         0
+  Tempo para esvaziar a fila no fim               1.6 s
 
 Garantias
   ok      Passo concluído nunca roda de novo
@@ -297,6 +370,8 @@ Garantias
   ok      Nenhuma espera termina antes da hora
   ok      Todo sinal aceito chega ao workflow
   ok      Nenhuma espera ou sinal é consumido duas vezes
+  ok      Nenhum worker pega uma versão que não conhece
+  ok      Toda execução roda só na versão em que nasceu
   ok      Toda execução termina com o resultado certo
   ok      Banco íntegro (integrity_check)
   ok      Nenhuma falha além das provocadas

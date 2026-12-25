@@ -110,16 +110,22 @@ export class SignalTooLateError extends Error {
   }
 }
 
-/** A execução pertence a outro workflow. */
+/** A execução pertence a outro workflow ou a outra versão dele. */
 export class WorkflowMismatchError extends Error {
   override readonly name = 'WorkflowMismatchError';
 
   constructor(
     readonly executionId: string,
+    /** Nome do workflow que criou a execução. */
     readonly expected: string,
+    /** Nome do workflow com que se tentou usá-la. */
     readonly actual: string,
+    readonly expectedVersion: number,
+    readonly actualVersion: number,
   ) {
-    super(`A execução "${executionId}" foi criada pelo workflow "${expected}" e não pode ser retomada por "${actual}".`);
+    super(
+      `A execução "${executionId}" é do workflow "${expected}", versão ${expectedVersion}, e não pode ser usada com "${actual}", versão ${actualVersion}.`,
+    );
   }
 }
 
@@ -152,7 +158,7 @@ export class NonDeterminismError extends Error {
         ? 'o workflow terminou antes disso'
         : `o workflow chamou ${OPERATION_NAMES[actualKind]} "${actual}"`;
     super(
-      `Não-determinismo na execução "${executionId}": a posição ${position} do histórico é ${OPERATION_NAMES[expectedKind]} "${expected}", mas ${divergence}.`,
+      `Não-determinismo na execução "${executionId}": a posição ${position} do histórico é ${OPERATION_NAMES[expectedKind]} "${expected}", mas ${divergence}. Declare uma versão nova e mantenha a antiga.`,
     );
   }
 }

@@ -55,6 +55,8 @@ export function observe(
         const lease = queue.acquire(options);
         if (lease === undefined) return undefined;
         const { executionId, token } = lease;
+        const versions = options.workflows.map(({ version }) => version);
+        journal.write({ type: 'acquired', executionId, token, versions, at: Date.now() });
         return {
           ...lease,
           store: {

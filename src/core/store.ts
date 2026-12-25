@@ -21,11 +21,14 @@ export type ExecutionEvent =
 export interface NewExecution {
   readonly id: string;
   readonly workflowName: string;
+  readonly workflowVersion: number;
   readonly input: Payload;
 }
 
 export interface ExecutionHistory {
   readonly workflowName: string;
+  /** A versão em que a execução nasceu. Nunca muda. */
+  readonly workflowVersion: number;
   /** O evento no índice `i` tem `seq = i + 1`. O primeiro é sempre `WORKFLOW_STARTED`. */
   readonly events: readonly ExecutionEvent[];
 }

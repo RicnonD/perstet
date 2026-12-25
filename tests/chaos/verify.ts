@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type {
+  AcquiredEntry,
   EffectEntry,
   Evidence,
   JournalEntry,
@@ -8,7 +9,7 @@ import type {
   StoredSignal,
   WorkerExit,
 } from './evidence.js';
-import { expectedOutput, type PedidoInput, SIGNAL_KEY, SLEEP_KEY, STEPS } from './pedido.js';
+import { expectedOutput, type PedidoInput, SIGNAL_KEY, SLEEP_KEY, STEPS, versionOf } from './pedido.js';
 
 /** As garantias do motor, com o texto usado no relatório. */
 export const RULES = {
@@ -21,6 +22,8 @@ export const RULES = {
   'wait-on-time': 'Nenhuma espera termina antes da hora',
   'signal-delivered': 'Todo sinal aceito chega ao workflow',
   'wait-once': 'Nenhuma espera ou sinal é consumido duas vezes',
+  'known-version': 'Nenhum worker pega uma versão que não conhece',
+  'own-version': 'Toda execução roda só na versão em que nasceu',
   'final-result': 'Toda execução termina com o resultado certo',
   integrity: 'Banco íntegro (integrity_check)',
   'unexpected-failure': 'Nenhuma falha além das provocadas',
@@ -61,6 +64,12 @@ export interface Stats {
   readonly lateSignals: number;
   /** Esperas em que o lease venceu entre o começo e o fim: o worker caiu ou travou antes de suspender ou ao acordar. */
   readonly interruptedWaits: number;
+  /** Execuções concluídas na versão nova. */
+  readonly newVersion: number;
+  /** Execuções que ficaram na fila enquanto um worker que não conhecia a versão delas pegava outra. */
+  readonly passedOver: number;
+  /** Execuções que passaram por workers com conjuntos diferentes de versões, como acontece em uma atualização. */
+  readonly handedOver: number;
 }
 
 export interface Verdict {
@@ -107,6 +116,7 @@ export function verify({ inputs, executions, signals, journal, exits, corruption
     else {
       verifyResult(execution, input, entries, report);
       waits.push(...verifyWaits(execution, input, entries, signalsById.get(execution.id) ?? [], report));
+      verifyVersions(execution, versionOf(input), entries, report);
     }
     verifyHistory(execution, entries, report);
   }
@@ -121,6 +131,7 @@ export function verify({ inputs, executions, signals, journal, exits, corruption
 
   const count = <T>(items: readonly T[], matches: (item: T) => boolean) => items.filter(matches).length;
   const events = executions.flatMap((execution) => execution.events);
+  const acquisitions = journal.filter((entry) => entry.type === 'acquired');
   const failures = events.filter((event) => event.type === 'ATTEMPT_FAILED').map(({ payload }) => failureName(payload));
   return {
     violations,
@@ -141,6 +152,11 @@ export function verify({ inputs, executions, signals, journal, exits, corruption
       duplicateSignals: count(journal, (entry) => entry.type === 'signal' && entry.outcome === 'duplicate'),
       lateSignals: count(journal, (entry) => entry.type === 'signal' && entry.outcome === 'late'),
       interruptedWaits: count(waits, (wait) => wait.interrupted),
+      newVersion: count(executions, ({ status, workflowVersion }) => status === 'COMPLETED' && workflowVersion > 1),
+      passedOver: count(executions, (execution) => wasPassedOver(execution, acquisitions)),
+      handedOver: count([...groupBy(acquisitions, ({ executionId }) => executionId).values()], (sameExecution) =>
+        sameExecution.some(({ versions }) => !isDeepStrictEqual(versions, sameExecution[0]?.versions)),
+      ),
     },
   };
 }
@@ -171,11 +187,52 @@ function verifyResult(
   }
 
   const completed = events.filter((event) => event.type === 'STEP_COMPLETED').map((event) => event.stepKey);
-  if (completed.join() !== STEPS.join()) report('final-result', `os passos concluídos são [${completed.join(', ')}]`);
+  if (completed.join() !== STEPS[versionOf(input)].join()) report('final-result', `os passos concluídos são [${completed.join(', ')}]`);
 }
 
 function acceptedSignals(journal: readonly JournalEntry[]) {
   return journal.filter((entry) => entry.type === 'signal').filter(({ outcome }) => outcome === 'accepted');
+}
+
+/** Confere quem pegou a execução e com que código ela rodou. */
+function verifyVersions(
+  { workflowVersion, events }: StoredExecution,
+  version: number,
+  journal: readonly JournalEntry[],
+  report: Report,
+): void {
+  if (workflowVersion !== version) {
+    report('own-version', `foi criada na versão ${version}, mas está no banco como ${workflowVersion}`);
+  }
+  const owners = new Set<number>();
+  for (const entry of journal) {
+    if (entry.type === 'effect' && entry.version !== version) {
+      report('own-version', `"${entry.stepKey}" rodou com o código da versão ${entry.version}, e não da ${version}`);
+    }
+    if (entry.type !== 'acquired') continue;
+    owners.add(entry.token);
+    if (!entry.versions.includes(version)) {
+      const known = entry.versions.join(', ');
+      report('known-version', `o token ${entry.token} foi para um worker que só conhece [${known}], e não a ${version}`);
+    }
+  }
+
+  // Quem gravou alguma coisa já tinha anotado que pegou a execução. O lease vencido é gravado pelo dono seguinte.
+  let token = 0;
+  for (const { seq, type, payload } of events) {
+    if (type === 'ATTEMPT_STARTED') token = (JSON.parse(payload ?? '{}') as { leaseToken: number }).leaseToken;
+    else if (type !== 'WORKFLOW_STARTED' && !owners.has(token)) {
+      if (type === 'ATTEMPT_FAILED' && failureName(payload) === LEASE_EXPIRED) continue;
+      report('known-version', `seq ${seq}: ${type} com o token ${token}, que nenhum worker anotou`);
+    }
+  }
+}
+
+/** Compara horários de processos diferentes, o que basta para contar, mas não para reprovar. */
+function wasPassedOver({ workflowVersion, events }: StoredExecution, acquisitions: readonly AcquiredEntry[]): boolean {
+  const createdAt = events[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+  const takenAt = events.find(({ type }) => type === 'ATTEMPT_STARTED')?.createdAt ?? Number.POSITIVE_INFINITY;
+  return acquisitions.some(({ versions, at }) => !versions.includes(workflowVersion) && at >= createdAt && at < takenAt);
 }
 
 interface WaitStats {

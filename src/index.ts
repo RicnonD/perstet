@@ -25,6 +25,7 @@ export {
   type Workflow,
   type WorkflowContext,
   type WorkflowFunction,
+  type WorkflowOptions,
   workflow,
 } from './core/workflow.js';
 export { openDatabase, type OpenDatabaseOptions, type SqliteDatabase } from './store/database.js';

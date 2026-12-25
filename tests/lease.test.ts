@@ -11,7 +11,7 @@ import { ManualClock } from './support/clock.js';
 import { readHistory } from './support/history.js';
 
 const LEASE_MS = 30_000;
-const options = { workflowNames: ['pedido'], leaseMs: LEASE_MS, maxAttempts: 10 };
+const options = { workflows: [{ name: 'pedido', version: 1 }], leaseMs: LEASE_MS, maxAttempts: 10 };
 const failure = { name: 'Error', message: 'API fora do ar' };
 
 let clock: ManualClock;
@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 function create(id: string, workflowName = 'pedido'): void {
-  store.createExecution({ id, workflowName, input: null });
+  store.createExecution({ id, workflowName, workflowVersion: 1, input: null });
 }
 
 function acquire(): Lease {
@@ -119,7 +119,7 @@ describe('disputa entre conexões', () => {
     };
     const storeA = createSqliteStore(open(), { now });
     const storeB = createSqliteStore(open({ busyTimeoutMs: 0 }), { now: clock.now });
-    storeA.createExecution({ id: 'exec-1', workflowName: 'pedido', input: null });
+    storeA.createExecution({ id: 'exec-1', workflowName: 'pedido', workflowVersion: 1, input: null });
 
     let intrusions = 0;
     duringAcquire = () => {

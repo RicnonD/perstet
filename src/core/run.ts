@@ -30,6 +30,8 @@ export interface StartExecutionOptions {
 /**
  * Registra uma nova execução e devolve seu ID. Nenhum código do workflow roda até {@link runExecution}.
  *
+ * A execução fica presa à versão de `workflow`: só um worker que a conheça vai rodá-la.
+ *
  * @throws {ExecutionAlreadyExistsError} se o `executionId` informado já foi usado.
  * @throws {SerializationError} se a entrada não é representável em JSON.
  */
@@ -43,6 +45,7 @@ export function startExecution<Input, Output>(
   store.createExecution({
     id,
     workflowName: workflow.name,
+    workflowVersion: workflow.version,
     input: serialize(input, `entrada do workflow "${workflow.name}"`),
   });
   return id;
@@ -57,6 +60,8 @@ export function startExecution<Input, Output>(
  *
  * @throws {ExecutionSuspendedError} se a execução chegou a uma espera que ainda não terminou. Chame de novo depois do
  * prazo ou do sinal, ou deixe um worker cuidar disso.
+ * @throws {WorkflowMismatchError} se a execução é de outro workflow ou de outra versão, mesmo que já tenha terminado: o
+ * resultado pode ter outro formato.
  */
 export async function runExecution<Input, Output>(
   store: ExecutionStore,
@@ -65,8 +70,9 @@ export async function runExecution<Input, Output>(
 ): Promise<Output> {
   const history = store.loadExecution(executionId);
   if (history === undefined) throw new ExecutionNotFoundError(executionId);
-  if (history.workflowName !== workflow.name) {
-    throw new WorkflowMismatchError(executionId, history.workflowName, workflow.name);
+  const { workflowName, workflowVersion } = history;
+  if (workflowName !== workflow.name || workflowVersion !== workflow.version) {
+    throw new WorkflowMismatchError(executionId, workflowName, workflow.name, workflowVersion, workflow.version);
   }
 
   const last = history.events.at(-1);

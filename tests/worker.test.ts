@@ -301,7 +301,7 @@ describe('lease perdido', () => {
     const running = worker([pedido]).runOnce();
 
     clock.freeze(30 * SECOND);
-    const taken = store.acquire({ workflowNames: ['pedido'], leaseMs: 30 * SECOND, maxAttempts: 10 });
+    const taken = store.acquire({ workflows: [{ name: 'pedido', version: 1 }], leaseMs: 30 * SECOND, maxAttempts: 10 });
     await clock.advance(0);
 
     await expect(running).resolves.toBe('abandoned');
