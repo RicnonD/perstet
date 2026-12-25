@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -63,6 +63,15 @@ describe('a CLI como processo', () => {
   ])('termina com o código %s e só escreve na saída de erro', (_name, args, status) => {
     expect(perstet(...args)).toEqual({ status, stdout: '', stderr: expect.stringMatching(/^Erro: /) });
   });
+});
+
+// No Windows, o npm escapa os argumentos conforme o primeiro comando do script. Se ele for um `.cmd`, como o `tsc`, escapa
+// uma vez a mais, e o `node` que vem depois recebe `^{\^ok\^:true^}` no lugar de `{"ok":true}`.
+it('`npm run cli` começa pelo node, para que aspas e espaços cheguem intactos no Windows', () => {
+  const { scripts } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+    scripts: Record<string, string>;
+  };
+  expect(scripts['cli']).toMatch(/^node .+ && node dist\/src\/cli\/main\.js$/);
 });
 
 it('consultas e replay com workers gravando não falham nem atrapalham os workers', async () => {

@@ -83,6 +83,13 @@ npm run cli -- inspect examples/simples.db pedido-2
 npm run cli -- replay examples/simples.db pedido-2
 ```
 
+No terceiro, dois pedidos esperam a aprovação de uma pessoa: um recebe a resposta, e no outro o prazo acaba.
+
+```sh
+npm run example:espera
+npm run cli -- inspect examples/espera.db pedido-1
+```
+
 Esses comandos já compilam o projeto. Para só compilar, use `npm run build`.
 
 **Use `npm run cli`, e não `npx perstet`.** O pacote não está publicado no npm. O `npm run` só roda o código desta pasta,
@@ -118,13 +125,45 @@ await createWorker(store, [pedido]).run(stop.signal);
 db.close();
 ```
 
-Três regras para quem escreve um workflow:
+Quatro regras para quem escreve um workflow:
 
 - **Todo efeito fica dentro de um passo.** O código fora dos passos roda de novo a cada retomada, então relógio, sorteio,
   rede e disco também ficam dentro.
 - **Os passos são sequenciais,** cada um com uma chave única, e o retorno precisa caber em JSON.
 - **Falha esperada é retornada, e não lançada.** Um erro lançado encerra a rodada, mesmo com `try/catch`, e o worker tenta de
   novo mais tarde. Para um erro que repetir não resolve, lance `PermanentError`.
+- **Cada recurso abre e fecha dentro do mesmo passo.** Quando o workflow para em uma espera, nenhum `catch` ou `finally` dele
+  roda. Um arquivo ou uma conexão aberta fora do passo ficaria aberta.
+
+### Esperas
+
+Um workflow pode esperar um tempo ou uma resposta de fora, por segundos ou por meses:
+
+```ts
+const pedido = workflow('pedido', async ({ step, sleep, waitForSignal }, { item }: PedidoInput) => {
+  await step('pedir-aprovacao', () => mensagens.pedirAprovacao(item));
+
+  const aprovacao = await waitForSignal<{ por: string }>('aprovacao', { timeoutMs: 3 * 24 * 60 * 60 * 1000 });
+  if (!aprovacao.received) return 'cancelado'; // O prazo acabou sem resposta.
+
+  await sleep('separacao', 60 * 60 * 1000);
+  await step('enviar', () => entregas.agendar(item, aprovacao.value.por));
+  return 'enviado';
+});
+
+// Em outro processo, quando a resposta chegar:
+sendSignal(store, 'pedido-1042', 'aprovacao', { por: 'Ana' });
+```
+
+- **Quem espera fica só no banco.** Não ocupa worker, não gasta tentativa e não depende de nenhum processo ligado.
+- **A hora de acordar é gravada uma vez.** Ela não recomeça depois de uma queda nem muda se o código mudar.
+- **O sinal pode chegar antes da espera.** Ele fica guardado e é entregue quando o workflow chegar lá.
+- **Vale o primeiro sinal de cada chave.** Enviar de novo é seguro: `sendSignal` devolve `'duplicate'` e não muda nada.
+- **Depois do prazo ou do fim da execução,** `sendSignal` lança `SignalTooLateError` e não grava nada.
+- **Para avisar outra execução, chame `sendSignal` dentro de um passo,** como qualquer outro efeito.
+- **As esperas seguem as regras dos passos:** uma por vez, sempre com `await`, e com uma chave que nenhum passo ou outra espera
+  da execução use.
+- **O valor do sinal vem de fora.** O motor garante que é JSON, mas não que tem o formato esperado. Confira antes de usar.
 
 ## CLI
 
@@ -134,6 +173,7 @@ Três regras para quem escreve um workflow:
 | `npm run cli -- inspect <banco> <execução>` | Mostra a linha do tempo de uma execução |
 | `npm run cli -- dlq <banco>` | Lista as execuções em `DEAD_LETTER` e o motivo |
 | `npm run cli -- replay <banco> <execução>` | Devolve à fila uma execução em `DEAD_LETTER` |
+| `npm run cli -- signal <banco> <execução> <chave> [json]` | Envia um sinal, com ou sem valor, para uma execução |
 | `npm run cli -- help` | Mostra a ajuda |
 
 `inspect` e `dlq` abrem o banco só para leitura e podem ser usados com os workers rodando. Textos longos aparecem cortados.
@@ -147,6 +187,16 @@ npm run cli '--' inspect examples/simples.db pedido-2 --full
 ```
 
 `replay` só aceita uma execução em `DEAD_LETTER`. Uma execução concluída, na fila ou em andamento é recusada, sem mudar nada.
+
+O valor de `signal` é um JSON entre aspas simples:
+
+```sh
+npm run cli -- signal loja.db pedido-1042 aprovacao '{"por":"Ana"}'
+```
+
+O Windows PowerShell 5.1 descarta as aspas de dentro. Nele, escreva `'{\"por\":\"Ana\"}'`. No PowerShell 7, o comando acima
+funciona como está. Um sinal repetido ou atrasado não é gravado, e o comando avisa e sai com o código 1.
+
 O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2 quando o comando está escrito errado.
 
 ## Garantias
@@ -157,9 +207,11 @@ O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2
 | Passo interrompido | Pode rodar de novo, sempre com a mesma chave de idempotência. |
 | Worker morre | O lease vence, por padrão em até 30 s, e outro worker assume. |
 | Worker trava e volta depois de perder o lease | O banco recusa suas gravações. |
-| Falha passageira | Nova tentativa com espera crescente, até 10 seguidas sem concluir nenhum passo. |
+| Falha passageira | Nova tentativa com espera crescente, até 10 seguidas sem concluir um passo nem chegar a uma espera. |
+| Espera por tempo ou sinal | Nunca acaba antes da hora, mesmo com quedas, e não ocupa worker. |
+| Sinal aceito | É entregue à espera da sua chave uma única vez, mesmo que o worker caia ou só volte depois do prazo. |
 | Erro permanente ou tentativas esgotadas | A execução vai para `DEAD_LETTER` e espera um replay manual. |
-| Código do workflow mudou a ordem ou o nome dos passos | A execução vai para `DEAD_LETTER`, sem misturar o resultado de um passo com o de outro. |
+| Código do workflow mudou a ordem ou o nome dos passos ou das esperas | A execução vai para `DEAD_LETTER`, sem misturar resultados. |
 
 ## Limites
 
@@ -179,7 +231,11 @@ O que faz parte do desenho:
 
 - **Cada worker roda uma execução por vez,** e cada execução tem um só dono por vez. Mais paralelismo exige mais workers.
 - **Os workers precisam ser atualizados juntos.** Um worker com código antigo pode mandar para `DEAD_LETTER` uma execução
-  iniciada pelo código novo. Ainda não há versionamento de workflows.
+  iniciada pelo código novo. Ainda não há versionamento de workflows, e isso pesa mais em esperas longas: quem espera por
+  dias vai acordar com o código que estiver instalado.
+- **Uma espera pode acabar um pouco depois da hora.** Um worker ocioso consulta a fila a cada segundo, por padrão, e um
+  ocupado termina antes o que está fazendo. A hora é a do relógio do sistema, então adiantá-lo encurta a espera.
+- **Quem grava no banco pode enviar sinais.** Não há autenticação.
 - **Tudo roda em uma máquina.** O SQLite aceita uma gravação por vez e não funciona em disco de rede neste modo.
 - **O histórico só cresce.** Não há limpeza nem compactação.
 - **Entradas, resultados e mensagens de erro ficam no banco como foram gravados.** Não ponha segredos neles.
@@ -202,25 +258,34 @@ A única dependência de produção é o `better-sqlite3`. As decisões, com as 
 - [0005: Política de lease, retry e dead-letter](docs/adr/0005-worker-lease-and-retry-policy.md)
 - [0006: Testes de queda e de caos com processos reais](docs/adr/0006-crash-and-chaos-testing.md)
 - [0007: CLI, leitura sem alterar o banco e build](docs/adr/0007-cli-read-only-access-and-build.md)
+- [0008: Espera durável por tempo e por sinal](docs/adr/0008-durable-waits.md)
 
 ## Teste de caos
 
 `npm run test:chaos` roda cinco workers em processos próprios, mata um deles a todo momento e trava outros por mais tempo
-que o lease. No fim, confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma
-rodada real de 60 s, com a semente 2026 e lease de 600 ms:
+que o lease. Cada pedido também passa por duas esperas, e o teste envia sinais antes, durante e depois da hora. No fim,
+confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma rodada real de 60 s, com a
+semente 2026 e lease de 600 ms:
 
 ```text
-  Execuções concluídas                       1866 de 1866
-  Passos concluídos                          5598
-  Efeitos disparados                         5939
-  Passos com efeito repetido                 322
-  Workers mortos com SIGKILL                 127
-  Leases vencidos (quedas e travamentos)     206
-  Workers vivos barrados por perder o lease  78
-  Falhas provocadas nos passos               182
-  Efeitos atrasados de quem perdeu o lease   0
-  Avisos de banco ocupado                    0
-  Tempo para esvaziar a fila no fim          0.8 s
+  Execuções concluídas                           911 de 911
+  Passos concluídos                              2733
+  Efeitos disparados                             2917
+  Passos com efeito repetido                     176
+  Workers mortos com SIGKILL                     124
+  Leases vencidos (quedas e travamentos)         210
+  Workers vivos barrados por perder o lease      88
+  Falhas provocadas nos passos                   87
+  Efeitos atrasados de quem perdeu o lease       0
+  Execuções suspensas em uma espera              1471
+  Esperas interrompidas por queda ou travamento  93
+  Execuções acordadas por um sinal               296
+  Sinais que chegaram antes da espera            251
+  Esperas encerradas pelo prazo                  281
+  Sinais repetidos, descartados                  202
+  Sinais recusados por atraso                    131
+  Avisos de banco ocupado                        0
+  Tempo para esvaziar a fila no fim              1.4 s
 
 Garantias
   ok      Passo concluído nunca roda de novo
@@ -229,6 +294,9 @@ Garantias
   ok      Histórico sem lacunas
   ok      Token de lease sempre cresce
   ok      Nenhuma tentativa sobreposta
+  ok      Nenhuma espera termina antes da hora
+  ok      Todo sinal aceito chega ao workflow
+  ok      Nenhuma espera ou sinal é consumido duas vezes
   ok      Toda execução termina com o resultado certo
   ok      Banco íntegro (integrity_check)
   ok      Nenhuma falha além das provocadas
@@ -247,7 +315,7 @@ npm run typecheck
 npm run test:chaos
 ```
 
-`npm test` inclui testes que matam um processo em sete pontos exatos, inclusive no meio de uma transação.
+`npm test` inclui testes que matam um processo em 15 pontos exatos, inclusive no meio de uma transação.
 O GitHub Actions roda os testes e a checagem de tipos em Linux a cada Pull Request.
 
 ## Licença

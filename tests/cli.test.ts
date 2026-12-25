@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/cli.js';
+import type { Wait } from '../src/core/wait.js';
 import { openDatabase, type SqliteDatabase } from '../src/store/database.js';
 import { createSqliteStore, type SqliteStore } from '../src/store/sqlite-store.js';
 import type { Lease } from '../src/worker/queue.js';
@@ -54,6 +55,14 @@ function deadLetter(id: string, message = 'CEP inválido'): void {
   acquire().deadLetter({ name: 'PermanentError', message, stack: `PermanentError: ${message}\n    at C:\\segredo.ts:1` });
 }
 
+/** Cria uma execução e a deixa suspensa em uma espera. */
+function suspend(id: string, key: string, wait: Wait): void {
+  create(id);
+  const lease = acquire();
+  lease.store.appendEvent(id, 3, { type: 'WAIT_STARTED', stepKey: key, payload: JSON.stringify(wait) });
+  lease.store.settleWait(id, 4, key, wait);
+}
+
 describe('inspect <banco>', () => {
   it('lista cada execução com o que falta para ela andar', () => {
     create('concluida');
@@ -82,6 +91,24 @@ describe('inspect <banco>', () => {
         '',
       ].join('\n'),
     );
+  });
+
+  it('diz o que cada execução suspensa espera e até quando', () => {
+    suspend('por-tempo', 'lembrete', { kind: 'sleep', until: clock.now() + 60_000 });
+    suspend('por-sinal', 'aprovacao', { kind: 'signal', until: clock.now() + 90_000 });
+    suspend('sem-prazo', 'aprovacao', { kind: 'signal', until: null });
+    suspend('acordando', 'pausa', { kind: 'sleep', until: clock.now() + 1 });
+    suspend('avisada', 'aprovacao', { kind: 'signal', until: null });
+    store.recordSignal('avisada', 'aprovacao', 'true');
+    clock.freeze(1);
+
+    expect(output('inspect', file).split('\n').slice(1, 6)).toEqual([
+      'por-tempo  pedido    1970-01-01 00:16:40.000  PENDING: espera "lembrete" até 1970-01-01 00:17:40.000',
+      'por-sinal  pedido    1970-01-01 00:16:40.000  PENDING: espera o sinal "aprovacao" até 1970-01-01 00:18:10.000',
+      'sem-prazo  pedido    1970-01-01 00:16:40.000  PENDING: espera o sinal "aprovacao", sem prazo',
+      'acordando  pedido    1970-01-01 00:16:40.000  PENDING: na fila',
+      'avisada    pedido    1970-01-01 00:16:40.000  PENDING: na fila',
+    ]);
   });
 
   it('avisa quando o banco não tem execuções', () => {
@@ -158,6 +185,50 @@ describe('inspect <banco> <execução>', () => {
     expect(text).toContain('  Passos      0 concluídos, 1 sem conclusão\n');
     expect(text).toContain('  Entrada     undefined\n');
     expect(text).not.toContain('Resultado');
+  });
+
+  it('mostra cada espera, até quando ela ia e como terminou', () => {
+    create('p1');
+    const waits = [
+      ['lembrete', { kind: 'sleep', until: clock.now() + 1_000 }],
+      ['aprovacao', { kind: 'signal', until: null }],
+      ['estoque', { kind: 'signal', until: clock.now() + 2_000 }],
+    ] as const;
+    let seq = 3;
+    for (const [key, wait] of waits) {
+      const { store: held } = acquire();
+      held.appendEvent('p1', seq++, { type: 'WAIT_STARTED', stepKey: key, payload: JSON.stringify(wait) });
+      held.settleWait('p1', seq++, key, wait);
+      if (key === 'aprovacao') store.recordSignal('p1', key, '{"ok":true}');
+      else clock.freeze(1_000);
+      acquire().store.settleWait('p1', ++seq, key, wait);
+      clock.freeze(0);
+      db.exec('UPDATE executions SET lease_expires_at = NULL');
+      seq += 2;
+    }
+
+    const timeline = output('inspect', file, 'p1').split('\n').filter((line) => /WAIT_|SUSPENDED/.test(line));
+    expect(timeline.map((line) => line.replace(/^ +\d+  \S+ /, ''))).toEqual([
+      '00:16:40.000  WAIT_STARTED       lembrete, até 1970-01-01 00:16:41.000',
+      '00:16:40.000  ATTEMPT_SUSPENDED',
+      '00:16:41.000  WAIT_COMPLETED     lembrete',
+      '00:16:41.000  WAIT_STARTED       sinal aprovacao, sem prazo',
+      '00:16:41.000  ATTEMPT_SUSPENDED',
+      '00:16:41.000  WAIT_COMPLETED     sinal aprovacao → {"ok":true}',
+      '00:16:41.000  WAIT_STARTED       sinal estoque, até 1970-01-01 00:16:42.000',
+      '00:16:41.000  ATTEMPT_SUSPENDED',
+      '00:16:42.000  WAIT_COMPLETED     sinal estoque: o prazo acabou',
+    ]);
+  });
+
+  it('mostra os sinais guardados que ninguém recebeu, o que revela uma chave errada', () => {
+    suspend('p1', 'aprovacao', { kind: 'signal', until: null });
+    store.recordSignal('p1', 'aprovacoa', '{"ok":true}');
+
+    const text = output('inspect', file, 'p1');
+
+    expect(text).toContain('  Estado          PENDING: espera o sinal "aprovacao", sem prazo\n');
+    expect(text).toContain('  Sinal guardado  aprovacoa, desde 1970-01-01 00:16:40.000: {"ok":true}\n');
   });
 
   it('uma queda não mostra a hora da nova tentativa, que começa em seguida', () => {
@@ -274,6 +345,10 @@ describe('replay <banco> <execução>', () => {
       },
     ],
     ['à espera de nova tentativa', () => acquire().retryIn(5_000, { name: 'Error', message: 'API fora do ar' })],
+    [
+      'suspensa em uma espera',
+      () => void acquire().store.settleWait('p1', 3, 'a', { kind: 'signal', until: null }),
+    ],
     ['concluída', () => store.appendEvent('p1', 2, { type: 'WORKFLOW_COMPLETED', payload: null })],
   ])('recusa uma execução %s, sem mudar nada', (_state, prepare) => {
     create('p1');
@@ -311,8 +386,74 @@ describe('replay <banco> <execução>', () => {
   });
 });
 
+describe('signal <banco> <execução> <chave> [json]', () => {
+  const signals = () => db.prepare('SELECT signal_key, payload FROM signals').all();
+
+  it('envia o sinal e acorda a execução que espera por ele', () => {
+    suspend('p1', 'aprovacao', { kind: 'signal', until: null });
+
+    expect(output('signal', file, 'p1', 'aprovacao', '{"ok":true}')).toBe(
+      'O sinal "aprovacao" foi gravado, e a execução "p1" voltou à fila para recebê-lo.\n',
+    );
+
+    expect(signals()).toEqual([{ signal_key: 'aprovacao', payload: '{"ok":true}' }]);
+    expect(acquire()).toMatchObject({ executionId: 'p1' });
+  });
+
+  it('avisa quando a execução ainda não espera por esse sinal, que fica guardado', () => {
+    suspend('p1', 'aprovacao', { kind: 'signal', until: null });
+
+    expect(output('signal', file, 'p1', 'aprovacoa')).toBe(
+      'O sinal "aprovacoa" foi gravado. A execução "p1" ainda não esperava por ele e só o receberá se chegar a uma espera com essa chave.\n',
+    );
+    expect(signals()).toEqual([{ signal_key: 'aprovacoa', payload: null }]);
+  });
+
+  it('um sinal repetido é avisado como falha, porque o valor novo foi descartado', () => {
+    create('p1');
+    run('signal', file, 'p1', 'aprovacao', 'true');
+
+    expect(run('signal', file, 'p1', 'aprovacao', 'false')).toEqual({
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Erro: A execução "p1" já tinha um sinal "aprovacao". Vale o primeiro, e este foi descartado.\n',
+    });
+    expect(signals()).toEqual([{ signal_key: 'aprovacao', payload: 'true' }]);
+  });
+
+  it('usa o relógio para recusar um sinal depois do prazo', () => {
+    suspend('p1', 'aprovacao', { kind: 'signal', until: clock.now() + 10 });
+    clock.freeze(10);
+
+    expect(run('signal', file, 'p1', 'aprovacao')).toEqual({
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Erro: O sinal "aprovacao" não foi aceito pela execução "p1": o prazo da espera acabou.\n',
+    });
+    expect(signals()).toEqual([]);
+  });
+
+  it.each(['{ok:true}', 'sim', '', '{"ok":'])('recusa %j, que não é JSON, e explica as aspas', (value) => {
+    create('p1');
+
+    const result = run('signal', file, 'p1', 'aprovacao', value);
+
+    expect(result).toMatchObject({ exitCode: 2, stdout: '' });
+    expect(result.stderr).toContain(`O valor do sinal não é um JSON válido: ${value}\n`);
+    expect(result.stderr).toContain(`'{\\"ok\\":true}'`);
+    expect(signals()).toEqual([]);
+  });
+
+  it('não migra um banco de uma versão anterior', () => {
+    db.pragma('user_version = 2');
+
+    expect(run('signal', file, 'p1', 'a')).toMatchObject({ exitCode: 1, stderr: expect.stringContaining('versão 2') });
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
+  });
+});
+
 describe('erros', () => {
-  it.each([['inspect'], ['dlq'], ['inspect', 'p1'], ['replay', 'p1']])(
+  it.each([['inspect'], ['dlq'], ['inspect', 'p1'], ['replay', 'p1'], ['signal', 'p1', 'a']])(
     '%s %s em um banco inexistente falha sem criar o arquivo',
     (command, ...execution) => {
       const path = join(directory, 'nao-existe.db');
@@ -326,8 +467,8 @@ describe('erros', () => {
     },
   );
 
-  it.each(['inspect', 'replay'])('%s de uma execução inexistente', (command) => {
-    expect(run(command, file, 'p1')).toEqual({
+  it.each([['inspect'], ['replay'], ['signal', 'a']])('%s de uma execução inexistente', (command, ...rest) => {
+    expect(run(command, file, 'p1', ...rest)).toEqual({
       exitCode: 1,
       stdout: '',
       stderr: 'Erro: Não existe execução com o ID "p1".\n',
@@ -341,6 +482,9 @@ describe('erros', () => {
     ['inspect sem banco', ['inspect']],
     ['dlq com execução', ['dlq', 'x.db', 'p1']],
     ['replay sem execução', ['replay', 'x.db']],
+    ['signal sem execução', ['signal', 'x.db']],
+    ['signal sem chave', ['signal', 'x.db', 'p1']],
+    ['signal com um valor partido em dois', ['signal', 'x.db', 'p1', 'a', '{"a":', '1}']],
     ['argumentos demais', ['inspect', 'x.db', 'p1', 'p2']],
     ['opção desconhecida', ['inspect', 'x.db', '--json']],
     ['--full sem execução', ['inspect', 'x.db', '--full']],
@@ -380,11 +524,18 @@ describe('erros', () => {
 it('caracteres de controle vindos do banco não chegam ao terminal', () => {
   deadLetter('p\u001b[2J1', 'linha 1\nlinha 2\u001b]0;título\u0007\u202e');
 
+  store.recordSignal('p\u001b[2J1', 'chave\u001b[2J', '"valor\u202e"');
+  suspend('outra', 'espera\u001b[2J', { kind: 'signal', until: null });
+
   for (const text of [
     output('inspect', file),
     output('inspect', file, 'p\u001b[2J1', '--full'),
     output('dlq', file),
     run('replay', file, 'x\u001b[2J').stderr,
+    output('inspect', file, 'outra'),
+    output('signal', file, 'outra', 'nova\u001b[2J'),
+    run('signal', file, 'outra', 'nova\u001b[2J').stderr,
+    run('signal', file, 'outra', 'a', '\u001b[2J').stderr,
   ]) {
     expect(text.replaceAll('\n', '')).not.toMatch(/[\p{Cc}\u202e]/u);
   }

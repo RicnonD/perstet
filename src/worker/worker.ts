@@ -1,5 +1,5 @@
-import { setTimeout as systemSleep } from 'node:timers/promises';
-import { LeaseLostError, StoreBusyError } from '../core/errors.js';
+import { setImmediate as nextTurn, setTimeout as systemSleep } from 'node:timers/promises';
+import { ExecutionSuspendedError, LeaseLostError, StoreBusyError } from '../core/errors.js';
 import { runExecution } from '../core/run.js';
 import type { ExecutionStore } from '../core/store.js';
 import type { Workflow } from '../core/workflow.js';
@@ -33,11 +33,14 @@ export interface WorkerOptions extends Partial<BackoffPolicy> {
   readonly random?: () => number;
 }
 
-/** `abandoned`: o worker perdeu o acesso à execução. Ela não falhou, e a tentativa não conta. */
-export type RunOutcome = 'idle' | 'completed' | 'retry-scheduled' | 'dead-lettered' | 'abandoned';
+/**
+ * - `suspended`: a execução chegou a uma espera e volta à fila no prazo ou no sinal. Também não é uma falha.
+ * - `abandoned`: o worker perdeu o acesso à execução. Ela não falhou, e a tentativa não conta.
+ */
+export type RunOutcome = 'idle' | 'completed' | 'suspended' | 'retry-scheduled' | 'dead-lettered' | 'abandoned';
 
 export interface Worker {
-  /** Pega no máximo uma execução da fila e a roda até o fim ou até falhar. */
+  /** Pega no máximo uma execução da fila e a roda até o fim, até uma espera ou até falhar. */
   runOnce(): Promise<RunOutcome>;
 
   /**
@@ -97,6 +100,11 @@ export function createWorker(
         lease.store.appendEvent(executionId, seq, event);
         progressed = true;
       },
+      settleWait(...args) {
+        const completion = lease.store.settleWait(...args);
+        progressed = true;
+        return completion;
+      },
     };
     const takeProgress = () => {
       const result = progressed;
@@ -113,6 +121,8 @@ export function createWorker(
       ]);
       return 'completed';
     } catch (error) {
+      // O ID é conferido porque um passo pode rodar outra execução e propagar a suspensão dela: isso é uma falha do passo.
+      if (error instanceof ExecutionSuspendedError && error.executionId === lease.executionId) return 'suspended';
       return await settleFailure(lease, error);
     } finally {
       finished.abort();
@@ -190,6 +200,9 @@ export function createWorker(
       }
       // `abandoned` também espera: a execução pode voltar à fila na hora, e o motivo ainda estar lá.
       if (outcome === 'idle' || outcome === 'abandoned') await sleep(pollIntervalMs, signal).catch(() => {});
+      // Passos síncronos só usam promises já resolvidas, que não deixam o event loop andar. Sem esta volta, uma fila
+      // sempre cheia impediria o processo de receber um SIGINT ou de disparar um timer.
+      else await nextTurn();
     }
   }
 

@@ -14,7 +14,7 @@ import { describeFailure, isPermanent, isUnavailable } from '../src/worker/failu
 describe('isPermanent', () => {
   it.each([
     [new PermanentError('pedido inválido')],
-    [new NonDeterminismError('exec-1', 1, 'a', 'b')],
+    [new NonDeterminismError('exec-1', 1, 'a', 'b', 'step', 'step')],
     [new DuplicateStepKeyError('exec-1', 'a')],
     [new ConcurrentStepError('exec-1', 'a', 'motivo')],
     [new SerializationError('retorno', '$', 'motivo')],

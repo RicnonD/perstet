@@ -1,6 +1,6 @@
 # ADR 0004: Contrato de execução dos passos
 
-- **Status:** aceito, complementado pelo [ADR 0005](0005-worker-lease-and-retry-policy.md)
+- **Status:** aceito, complementado pelos ADRs [0005](0005-worker-lease-and-retry-policy.md) e [0008](0008-durable-waits.md)
 - **Data:** 2026-12-25
 
 ## Contexto

@@ -68,3 +68,26 @@ describe('examples/queda.ts', () => {
     expect(timeline).not.toContain('reservar (2ª vez)');
   }, 20_000);
 });
+
+describe('examples/espera.ts', () => {
+  it('o sinal libera um pedido, e o prazo sem resposta cancela o outro', () => {
+    const lines = runExample('espera').split('\n');
+    const steps = lines.filter((line) => line.startsWith('['));
+
+    expect(steps).toEqual([
+      '[pedido-1] reservar: teclado',
+      '[pedido-2] reservar: monitor',
+      '[pedido-1] enviar: teclado, aprovado por Ana',
+      '[pedido-2] cancelar: ninguém respondeu a tempo',
+    ]);
+    expect(lines).toContain('pedido-1: enviado');
+    expect(lines).toContain('pedido-2: cancelado');
+
+    const database = join(directory, 'examples/espera.db');
+    expect(perstet('inspect', database)).toContain('2 execuções: 2 COMPLETED.');
+    const timeline = perstet('inspect', database, 'pedido-1');
+    expect(timeline).toMatch(/Tentativas +3\n/);
+    expect(timeline).toMatch(/WAIT_COMPLETED +sinal aprovacao/);
+    expect(timeline).toMatch(/WAIT_COMPLETED +separacao/);
+  }, 20_000);
+});

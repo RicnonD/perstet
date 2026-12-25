@@ -3,19 +3,25 @@ export {
   DuplicateStepKeyError,
   ExecutionAlreadyExistsError,
   ExecutionNotFoundError,
+  ExecutionSuspendedError,
   HistoryConflictError,
   LeaseLostError,
   NonDeterminismError,
   NotDeadLetteredError,
   PermanentError,
   SerializationError,
+  SignalTooLateError,
   StoreBusyError,
   WorkflowMismatchError,
 } from './core/errors.js';
 export { runExecution, startExecution, type StartExecutionOptions } from './core/run.js';
+export { sendSignal, type SignalOutcome } from './core/signal.js';
 export {
+  type SignalResult,
+  type SleepFunction,
   type StepContext,
   type StepFunction,
+  type WaitForSignalFunction,
   type Workflow,
   type WorkflowContext,
   type WorkflowFunction,

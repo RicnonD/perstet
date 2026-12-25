@@ -1,5 +1,7 @@
 import type { Payload } from '../core/serialization.js';
 import type { ExecutionEvent } from '../core/store.js';
+import type { Wait } from '../core/wait.js';
+import type { SignalResult } from '../core/workflow.js';
 import type { DeadLetter, ExecutionDetails, ExecutionSummary, TimelineEntry } from '../store/sqlite-reader.js';
 import type { AttemptFailed, AttemptStarted, Failure } from '../worker/queue.js';
 
@@ -78,6 +80,10 @@ export function formatDetails(execution: ExecutionDetails, { now, full }: Detail
       if (event.type === 'WORKFLOW_COMPLETED') return [['Resultado', formatPayload(event.payload, show)]];
       return [];
     }),
+    ...execution.unusedSignals.map(({ key, payload, receivedAt }) => [
+      'Sinal guardado',
+      `${escapeControl(key)}, desde ${formatTime(receivedAt)}: ${formatPayload(payload, show)}`,
+    ]),
   ];
 
   return [
@@ -125,6 +131,15 @@ function describeEvent(
     }
     case 'STEP_COMPLETED':
       return `${escapeControl(event.stepKey)} → ${formatPayload(event.payload, show)}`;
+    case 'WAIT_STARTED':
+      return describeWait(event.stepKey, parse<Wait>(event));
+    case 'WAIT_COMPLETED': {
+      // Uma espera por tempo não tem resultado.
+      if (event.payload === null) return escapeControl(event.stepKey);
+      const result = parse<SignalResult<unknown>>(event);
+      const key = `sinal ${escapeControl(event.stepKey)}`;
+      return result.received ? `${key} → ${show(JSON.stringify(result.value) ?? 'undefined')}` : `${key}: o prazo acabou`;
+    }
     case 'ATTEMPT_STARTED': {
       const { attempt, leaseToken } = parse<AttemptStarted>(event);
       return `tentativa ${attempt}, lease ${leaseToken}`;
@@ -135,16 +150,31 @@ function describeEvent(
       const next = retryAt === null || retryAt <= at ? '' : ` (nova tentativa em ${formatTime(retryAt)})`;
       return `tentativa ${attempt}, ${formatFailure(error, show)}${next}`;
     }
+    case 'ATTEMPT_SUSPENDED':
     case 'WORKFLOW_DEAD_LETTERED':
     case 'WORKFLOW_REQUEUED':
       return '';
   }
 }
 
-function formatStatus({ status, nextAttemptAt, leaseExpiresAt }: ExecutionSummary, now: number): string {
+function describeWait(key: string, { kind, until }: Wait): string {
+  return `${kind === 'signal' ? 'sinal ' : ''}${escapeControl(key)}, ${formatLimit(until)}`;
+}
+
+function formatLimit(until: number | null): string {
+  return until === null ? 'sem prazo' : `até ${formatTime(until)}`;
+}
+
+function formatStatus({ status, nextAttemptAt, leaseExpiresAt, wait }: ExecutionSummary, now: number): string {
   if (status !== 'PENDING') return status;
   if (leaseExpiresAt !== null) {
     return leaseExpiresAt > now ? 'PENDING: em andamento' : 'PENDING: lease vencido, à espera de outro worker';
+  }
+  // Vencido o prazo, ela só espera um worker livre, como qualquer outra da fila.
+  if (wait !== null && nextAttemptAt > now) {
+    const key = `"${escapeControl(wait.key)}"`;
+    if (wait.kind === 'sleep') return `PENDING: espera ${key} ${formatLimit(wait.until)}`;
+    return `PENDING: espera o sinal ${key}${wait.until === null ? ',' : ''} ${formatLimit(wait.until)}`;
   }
   return nextAttemptAt > now ? `PENDING: nova tentativa em ${formatTime(nextAttemptAt)}` : 'PENDING: na fila';
 }
@@ -164,8 +194,10 @@ function formatPayload(payload: Payload, show: ShowText): string {
   return payload === null ? 'undefined' : show(payload);
 }
 
-/** Lê o conteúdo que a fila gravou no evento. */
-function parse<T>(event: Extract<ExecutionEvent, { type: 'ATTEMPT_STARTED' | 'ATTEMPT_FAILED' }>): T {
+type EngineEvent = 'ATTEMPT_STARTED' | 'ATTEMPT_FAILED' | 'WAIT_STARTED' | 'WAIT_COMPLETED';
+
+/** Lê o conteúdo que o próprio motor gravou no evento. */
+function parse<T>(event: Extract<ExecutionEvent, { type: EngineEvent }>): T {
   return JSON.parse(event.payload as string) as T;
 }
 

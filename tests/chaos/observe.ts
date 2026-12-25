@@ -1,4 +1,3 @@
-import type { ExecutionEvent } from '../../src/core/store.js';
 import type { SqliteDatabase } from '../../src/store/database.js';
 import type { ExecutionQueue } from '../../src/worker/queue.js';
 import type { EffectEntry, Journal } from './evidence.js';
@@ -22,14 +21,18 @@ export interface Observer {
   recordEffect(call: StepCall, started: StartedStep): void;
 }
 
-export type AppendListener = (moment: 'before' | 'after', event: ExecutionEvent) => void;
+/**
+ * Chamado em volta de cada gravação da rodada. `write` é o evento e sua chave, como `STEP_COMPLETED cobrar`. Antes de uma
+ * espera ser resolvida, não se sabe qual será o evento, e `write` é `settleWait` e a chave.
+ */
+export type WriteListener = (moment: 'before' | 'after', write: string) => void;
 
 /** Envolve o armazenamento por fora, sem nenhum gancho em `src/`. */
 export function observe(
   db: SqliteDatabase,
   queue: ExecutionQueue,
   journal: Journal,
-  onAppend: AppendListener = () => {},
+  onWrite: WriteListener = () => {},
 ): Observer {
   // Uma única consulta, para que as respostas sejam do mesmo instante.
   const selectOwner = db.prepare<[string, string], Snapshot>(`
@@ -57,10 +60,17 @@ export function observe(
           store: {
             ...lease.store,
             appendEvent(id, seq, event) {
-              onAppend('before', event);
+              const name = 'stepKey' in event ? `${event.type} ${event.stepKey}` : event.type;
+              onWrite('before', name);
               lease.store.appendEvent(id, seq, event);
               if (event.type === 'STEP_STARTED') startedSteps.set(id, { token, startedSeq: seq });
-              onAppend('after', event);
+              onWrite('after', name);
+            },
+            settleWait(id, seq, key, wait) {
+              onWrite('before', `settleWait ${key}`);
+              const completion = lease.store.settleWait(id, seq, key, wait);
+              onWrite('after', completion === undefined ? 'ATTEMPT_SUSPENDED' : `WAIT_COMPLETED ${key}`);
+              return completion;
             },
           },
           retryIn(delayMs, failure) {

@@ -53,6 +53,30 @@ const MIGRATIONS: readonly string[] = [
 
   CREATE INDEX executions_pending ON executions (next_attempt_at) WHERE status = 'PENDING';
   `,
+  `
+  -- Espera em que a execução está suspensa. Ela continua PENDING, e next_attempt_at diz quando volta à fila.
+  -- O CHECK garante que quem espera não prende um worker.
+  ALTER TABLE executions ADD COLUMN wait_key TEXT CHECK (wait_key IS NULL OR lease_expires_at IS NULL);
+
+  CREATE UNIQUE INDEX events_wait_once
+    ON events (execution_id, step_key, type) WHERE type IN ('WAIT_STARTED', 'WAIT_COMPLETED');
+
+  -- Sinais recebidos de fora. Só o dono do lease grava em events, então eles chegam por aqui, e a própria execução
+  -- copia o valor para o histórico. A chave primária faz valer o primeiro de cada chave.
+  CREATE TABLE signals (
+    execution_id TEXT    NOT NULL REFERENCES executions (id),
+    signal_key   TEXT    NOT NULL,
+    payload      TEXT,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (execution_id, signal_key)
+  ) STRICT;
+
+  CREATE TRIGGER signals_reject_update BEFORE UPDATE ON signals
+    BEGIN SELECT RAISE(ABORT, 'signals é append-only'); END;
+
+  CREATE TRIGGER signals_reject_delete BEFORE DELETE ON signals
+    BEGIN SELECT RAISE(ABORT, 'signals é append-only'); END;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

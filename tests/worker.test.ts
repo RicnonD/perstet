@@ -429,6 +429,23 @@ describe('run', () => {
     expect(readHistory(store, 'exec-2')).toEqual(['WORKFLOW_STARTED']);
   });
 
+  it('atende a um pedido de parada entre duas execuções, mesmo com a fila cheia de passos síncronos', async () => {
+    const done: string[] = [];
+    const current = stop;
+    const pedido = workflow('pedido', ({ step }, input: string) =>
+      step('a', () => {
+        done.push(input);
+        // Como um SIGINT: só chega quando o event loop anda. Promises resolvidas não bastam.
+        setImmediate(() => current.abort());
+      }),
+    );
+    for (const input of ['1', '2', '3']) startExecution(store, pedido, input);
+
+    await worker([pedido]).run(stop.signal);
+
+    expect(done).toEqual(['1']);
+  });
+
   it('não roda nada se o sinal já veio cancelado', async () => {
     const pedido = workflow('pedido', async () => {});
     startExecution(store, pedido, undefined, { executionId });

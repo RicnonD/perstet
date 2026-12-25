@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { EffectEntry, Evidence, JournalEntry, StoredEvent, StoredExecution } from './chaos/evidence.js';
-import { expectedOutput } from './chaos/pedido.js';
+import type {
+  EffectEntry,
+  Evidence,
+  JournalEntry,
+  SignalEntry,
+  StoredEvent,
+  StoredExecution,
+  WaitEntry,
+} from './chaos/evidence.js';
+import { expectedOutput, SIGNAL_KEY, SLEEP_KEY } from './chaos/pedido.js';
 import { type Rule, verify } from './chaos/verify.js';
 
 const input = { id: 'p1', valor: 5 };
@@ -68,6 +76,7 @@ const killedWorker = { worker: 1, killed: true, code: null, signal: 'SIGKILL', s
 const evidence: Evidence = {
   inputs: [input],
   executions: [execution],
+  signals: [],
   journal,
   exits: [killedWorker],
   corruption: [],
@@ -120,6 +129,13 @@ it('aceita uma execução correta e conta o que aconteceu com ela', () => {
       recordedFailures: 1,
       lostLeases: 0,
       busyWarnings: 0,
+      suspensions: 0,
+      wokenBySignal: 0,
+      earlySignals: 0,
+      timeouts: 0,
+      duplicateSignals: 0,
+      lateSignals: 0,
+      interruptedWaits: 0,
     },
   });
 });
@@ -297,6 +313,237 @@ describe('falsificações que o verificador precisa detectar', () => {
   ];
 
   it.each(cases)('%s', (_name, rule, altered) => {
+    expect(brokenRules(altered)).toContain(rule);
+  });
+});
+
+describe('esperas e sinais', () => {
+  const waitingInput = { id: 'p2', valor: 5, esperas: { separacaoMs: 1_500, prazoMs: 5_000 } };
+  const APPROVAL = 7;
+  const waitEntry = (key: string, moment: WaitEntry['moment'], at: number, value?: number): WaitEntry => ({
+    type: 'wait',
+    executionId: 'p2',
+    key,
+    moment,
+    at,
+    ...(value !== undefined && { result: { received: true, value } }),
+  });
+  const signal = (changes: Partial<SignalEntry> = {}): SignalEntry => ({
+    type: 'signal',
+    executionId: 'p2',
+    key: SIGNAL_KEY,
+    value: APPROVAL,
+    outcome: 'accepted',
+    sentAt: 12_400,
+    answeredAt: 12_500,
+    ...changes,
+  });
+  const effectOf = (stepKey: string, token: number, startedSeq: number) =>
+    effect(stepKey, token, startedSeq, { executionId: 'p2', idempotencyKey: `p2-${stepKey}` });
+
+  /** O workflow dorme, acorda na hora e recebe a aprovação antes do prazo. Alguém ainda manda um segundo valor. */
+  const waiting: StoredExecution = {
+    id: 'p2',
+    status: 'COMPLETED',
+    leaseToken: 3,
+    leaseExpiresAt: null,
+    events: [
+      event(1, 'WORKFLOW_STARTED', null, waitingInput),
+      event(2, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 1 }),
+      event(3, 'STEP_STARTED', 'reservar'),
+      event(4, 'STEP_COMPLETED', 'reservar', 1),
+      event(5, 'WAIT_STARTED', SLEEP_KEY, { kind: 'sleep', until: 6_500 }),
+      event(6, 'ATTEMPT_SUSPENDED'),
+      event(7, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 2 }),
+      event(8, 'WAIT_COMPLETED', SLEEP_KEY),
+      event(9, 'STEP_STARTED', 'cobrar'),
+      event(10, 'STEP_COMPLETED', 'cobrar', 1),
+      event(11, 'WAIT_STARTED', SIGNAL_KEY, { kind: 'signal', until: 16_000 }),
+      event(12, 'ATTEMPT_SUSPENDED'),
+      event(13, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 3 }),
+      event(14, 'WAIT_COMPLETED', SIGNAL_KEY, { received: true, value: APPROVAL }),
+      event(15, 'STEP_STARTED', 'enviar'),
+      event(16, 'STEP_COMPLETED', 'enviar', 1),
+      event(17, 'WORKFLOW_COMPLETED', null, expectedOutput(waitingInput, APPROVAL)),
+    ],
+  };
+  const waitJournal: readonly JournalEntry[] = [
+    effectOf('reservar', 1, 3),
+    waitEntry(SLEEP_KEY, 'before', 5_000),
+    waitEntry(SLEEP_KEY, 'before', 7_000),
+    waitEntry(SLEEP_KEY, 'after', 8_000),
+    effectOf('cobrar', 2, 9),
+    waitEntry(SIGNAL_KEY, 'before', 11_000),
+    signal(),
+    signal({ value: 9, outcome: 'duplicate', sentAt: 12_600, answeredAt: 12_600 }),
+    waitEntry(SLEEP_KEY, 'before', 13_000),
+    waitEntry(SLEEP_KEY, 'after', 13_000),
+    waitEntry(SIGNAL_KEY, 'before', 13_000),
+    waitEntry(SIGNAL_KEY, 'after', 14_000, APPROVAL),
+    effectOf('enviar', 3, 15),
+  ];
+  const correct: Evidence = {
+    ...evidence,
+    inputs: [waitingInput],
+    executions: [waiting],
+    signals: [{ executionId: 'p2', key: SIGNAL_KEY, payload: String(APPROVAL) }],
+    journal: waitJournal,
+  };
+
+  const withEvent = (seq: number, changes: Partial<StoredEvent>, from = correct): Evidence => ({
+    ...from,
+    executions: from.executions.map((stored) => ({
+      ...stored,
+      events: stored.events.map((other) => (other.seq === seq ? { ...other, ...changes } : other)),
+    })),
+  });
+  const withExtraEvent = (index: number, extra: StoredEvent): Evidence => ({
+    ...correct,
+    executions: [
+      { ...waiting, events: renumber([...waiting.events.slice(0, index), extra, ...waiting.events.slice(index)]) },
+    ],
+  });
+  const withJournal = (change: (entry: JournalEntry) => JournalEntry | undefined, from = correct): Evidence => ({
+    ...from,
+    journal: from.journal.flatMap((entry) => change(entry) ?? []),
+  });
+  const withSignal = (changes: Partial<SignalEntry> | undefined) =>
+    withJournal((entry) => {
+      if (entry.type !== 'signal' || entry.outcome !== 'accepted') return entry;
+      return changes && { ...entry, ...changes };
+    });
+  const withResult = (result: WaitEntry['result'], at = 14_000, from = correct) =>
+    withJournal(
+      (entry) => (entry.type === 'wait' && entry.result !== undefined && result ? { ...entry, at, result } : entry),
+      from,
+    );
+  /** A mesma execução, mas em que ninguém enviou nada e o prazo venceu. */
+  const timedOut: Evidence = withEvent(
+    17,
+    { payload: String(expectedOutput(waitingInput)) },
+    withEvent(
+      14,
+      { payload: JSON.stringify({ received: false }), createdAt: 16_100 },
+      withEvent(
+        13,
+        { createdAt: 16_000 },
+        withResult({ received: false }, 16_200, {
+          ...withJournal((entry) => (entry.type === 'signal' ? undefined : entry)),
+          signals: [],
+        }),
+      ),
+    ),
+  );
+
+  it('aceita uma execução correta e conta o que aconteceu com ela', () => {
+    const verdict = verify(correct);
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ suspensions: 2, wokenBySignal: 1, duplicateSignals: 1, timeouts: 0 });
+  });
+
+  it('aceita uma espera encerrada pelo prazo', () => {
+    const verdict = verify(timedOut);
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ suspensions: 2, wokenBySignal: 0, timeouts: 1 });
+  });
+
+  it('conta um sinal que chegou antes da espera e uma espera interrompida por uma queda', () => {
+    const early = verify(withSignal({ sentAt: 9_000, answeredAt: 9_000 }));
+    const interrupted = verify(
+      withEvent(6, { type: 'ATTEMPT_FAILED', payload: JSON.stringify({ error: { name: 'LeaseExpiredError' } }) }),
+    );
+
+    expect(early.stats).toMatchObject({ earlySignals: 1 });
+    expect(interrupted.stats).toMatchObject({ interruptedWaits: 1 });
+    expect(interrupted.violations).toEqual([]);
+  });
+
+  it('aceita um sinal recusado depois do prazo ou do fim', () => {
+    const late = signal({ value: 9, outcome: 'late', sentAt: 15_999, answeredAt: 16_000 });
+    const verdict = verify({ ...timedOut, journal: [...timedOut.journal, late] });
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ lateSignals: 1 });
+  });
+
+  const cases: readonly (readonly [string, Rule, Evidence])[] = [
+    [
+      'a hora gravada é menor do que a pedida',
+      'wait-on-time',
+      withEvent(5, { payload: JSON.stringify({ kind: 'sleep', until: 6_499 }) }),
+    ],
+    ['a execução volta à fila antes da hora', 'wait-on-time', withEvent(7, { createdAt: 6_499 })],
+    [
+      'a execução volta à fila antes do prazo e antes do sinal',
+      'wait-on-time',
+      withSignal({ sentAt: 13_100, answeredAt: 13_100 }),
+    ],
+    [
+      'o workflow passa da espera antes da hora',
+      'wait-on-time',
+      withJournal((entry) => (entry.type === 'wait' && entry.at === 8_000 ? { ...entry, at: 6_499 } : entry)),
+    ],
+    ['o prazo é dado por vencido antes da hora', 'wait-on-time', withResult({ received: false }, 15_999, timedOut)],
+    ['um sinal aceito não chega ao workflow', 'signal-delivered', withResult({ received: false }, 16_200)],
+    ['o workflow recebe um valor que não é o do sinal aceito', 'signal-delivered', withResult({ received: true, value: 9 })],
+    ['o workflow recebe um sinal que ninguém enviou', 'signal-delivered', withSignal(undefined)],
+    ['um sinal aceito não está no banco', 'signal-delivered', { ...correct, signals: [] }],
+    [
+      'o banco guarda um sinal que foi recusado',
+      'signal-delivered',
+      { ...timedOut, signals: correct.signals },
+    ],
+    [
+      'um sinal é recusado antes do prazo',
+      'signal-delivered',
+      { ...timedOut, journal: [...timedOut.journal, signal({ outcome: 'late' })] },
+    ],
+    ['um sinal é aceito depois do prazo', 'signal-delivered', withSignal({ sentAt: 16_000, answeredAt: 16_000 })],
+    [
+      'o workflow nunca passa da espera',
+      'signal-delivered',
+      withJournal((entry) => (entry.type === 'wait' && entry.result !== undefined ? undefined : entry)),
+    ],
+    [
+      'uma espera some do histórico',
+      'signal-delivered',
+      { ...correct, executions: [{ ...waiting, events: renumber(waiting.events.filter(({ seq }) => seq !== 8)) }] },
+    ],
+    [
+      'uma espera começa duas vezes',
+      'wait-once',
+      withExtraEvent(7, event(0, 'WAIT_STARTED', SLEEP_KEY, { kind: 'sleep', until: 8_500 })),
+    ],
+    [
+      'uma espera termina duas vezes',
+      'wait-once',
+      withExtraEvent(14, event(0, 'WAIT_COMPLETED', SIGNAL_KEY, { received: true, value: APPROVAL })),
+    ],
+    [
+      'dois sinais são aceitos para a mesma espera',
+      'wait-once',
+      { ...correct, journal: [...waitJournal, signal({ value: 9 })] },
+    ],
+    [
+      'o resultado da espera muda entre duas rodadas',
+      'wait-once',
+      { ...correct, journal: [...waitJournal, waitEntry(SIGNAL_KEY, 'after', 14_500, 9)] },
+    ],
+    [
+      'a execução grava algo enquanto está suspensa',
+      'no-overlap',
+      withExtraEvent(6, event(0, 'STEP_STARTED', 'cobrar')),
+    ],
+    [
+      'o resultado final ignora a aprovação',
+      'final-result',
+      withEvent(17, { payload: String(expectedOutput(waitingInput)) }),
+    ],
+  ];
+
+  it.each(cases)('detecta quando %s', (_name, rule, altered) => {
     expect(brokenRules(altered)).toContain(rule);
   });
 });

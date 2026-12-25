@@ -1,6 +1,6 @@
 # ADR 0002: Modelo de replay determinístico
 
-- **Status:** aceito, complementado pelo [ADR 0004](0004-step-execution-contract.md)
+- **Status:** aceito, complementado pelos ADRs [0004](0004-step-execution-contract.md) e [0008](0008-durable-waits.md)
 - **Data:** 2026-12-25
 
 ## Contexto

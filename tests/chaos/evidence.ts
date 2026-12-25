@@ -1,6 +1,6 @@
 import { closeSync, openSync, readFileSync, writeSync } from 'node:fs';
 import type { SqliteDatabase } from '../../src/store/database.js';
-import type { PedidoInput, StepCall } from './pedido.js';
+import type { PedidoInput, StepCall, WaitCall } from './pedido.js';
 import type { ChildExit } from './processes.js';
 
 /** Um efeito externo, com o que o banco dizia naquele instante. */
@@ -17,8 +17,29 @@ export interface EffectEntry extends StepCall {
   readonly alreadyCompleted: boolean;
 }
 
+export interface WaitEntry extends WaitCall {
+  readonly type: 'wait';
+  /** Hora do relógio que o motor usou neste processo. */
+  readonly at: number;
+}
+
+/** Um envio de sinal, anotado por quem enviou. */
+export interface SignalEntry {
+  readonly type: 'signal';
+  readonly executionId: string;
+  readonly key: string;
+  readonly value: number;
+  /** `late`: o motor recusou, porque a execução terminou ou o prazo acabou. */
+  readonly outcome: 'accepted' | 'duplicate' | 'late';
+  /** Antes e depois da chamada. O motor leu o relógio entre as duas horas. */
+  readonly sentAt: number;
+  readonly answeredAt: number;
+}
+
 export type JournalEntry =
   | EffectEntry
+  | WaitEntry
+  | SignalEntry
   /** A tentativa conseguiu registrar a própria falha. */
   | { readonly type: 'failed'; readonly executionId: string; readonly token: number }
   /** A tentativa vai devolver a execução à fila. `held`: ela ainda tinha o lease. */
@@ -61,6 +82,12 @@ export interface StoredEvent {
   readonly createdAt: number;
 }
 
+export interface StoredSignal {
+  readonly executionId: string;
+  readonly key: string;
+  readonly payload: string | null;
+}
+
 export interface StoredExecution {
   readonly id: string;
   readonly status: string;
@@ -80,6 +107,7 @@ export interface Evidence {
   /** O que foi pedido ao motor. Vem de quem criou as execuções, e não do banco. */
   readonly inputs: readonly PedidoInput[];
   readonly executions: readonly StoredExecution[];
+  readonly signals: readonly StoredSignal[];
   readonly journal: readonly JournalEntry[];
   readonly exits: readonly WorkerExit[];
   /** Problemas apontados pelo próprio SQLite. */
@@ -104,11 +132,15 @@ export function readEvidence(
     .all()
     .map((execution) => ({ ...execution, events: selectEvents.all(execution.id) }));
 
+  const signals = db
+    .prepare<[], StoredSignal>('SELECT execution_id AS executionId, signal_key AS key, payload FROM signals')
+    .all();
   const integrity = db.prepare<[], string>('PRAGMA integrity_check').pluck().all();
   const orphans = db.pragma('foreign_key_check') as unknown[];
   return {
     inputs,
     executions,
+    signals,
     journal,
     exits,
     corruption: [...integrity.filter((line) => line !== 'ok'), ...orphans.map((orphan) => JSON.stringify(orphan))],

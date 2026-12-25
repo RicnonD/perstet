@@ -16,7 +16,10 @@ export interface ChaosChildConfig {
   readonly leaseMs: number;
   /** Duração máxima de cada metade de um passo, antes e depois do efeito. */
   readonly maxPauseMs: number;
-  /** Chance de o passo travar o processo por mais tempo que o lease, logo depois do efeito. */
+  /**
+   * Chance de o processo travar por mais tempo que o lease, logo depois do efeito de um passo ou entre gravar uma espera e
+   * suspender a execução.
+   */
   readonly stallRate: number;
   /** Chance de o passo falhar depois do efeito. */
   readonly failureRate: number;
@@ -32,17 +35,28 @@ runAsChild(async (config: ChaosChildConfig) => {
   const random = createRandom(config.seed);
   const db = openDatabase(config.databasePath);
   const journal = new Journal(config.journalPath);
-  const observer = observe(db, createSqliteStore(db), journal);
-
-  const pedido = createPedido(async (call) => {
-    const started = observer.startedStep(call.executionId);
-    await sleep(random.between(0, maxPauseMs));
-    observer.recordEffect(call, started);
-    await sleep(random.between(0, maxPauseMs));
-    // Volta logo depois de o lease vencer, enquanto o novo dono ainda trabalha: é quando ele mais poderia atrapalhar.
+  // Volta logo depois de o lease vencer, enquanto o novo dono ainda trabalha: é quando ele mais poderia atrapalhar.
+  const maybeStall = () => {
     if (random.chance(stallRate)) freeze(random.between(leaseMs, 1.5 * leaseMs));
-    if (random.chance(failureRate)) throw new InjectedError('falha provocada pelo teste');
+  };
+  const observer = observe(db, createSqliteStore(db), journal, (moment, write) => {
+    if (moment !== 'before' || !write.startsWith('settleWait')) return;
+    // Alarga a janela entre gravar a espera e suspender, para que quedas e sinais caiam dentro dela.
+    freeze(random.between(0, maxPauseMs / 2));
+    maybeStall();
   });
+
+  const pedido = createPedido(
+    async (call) => {
+      const started = observer.startedStep(call.executionId);
+      await sleep(random.between(0, maxPauseMs));
+      observer.recordEffect(call, started);
+      await sleep(random.between(0, maxPauseMs));
+      maybeStall();
+      if (random.chance(failureRate)) throw new InjectedError('falha provocada pelo teste');
+    },
+    (call) => journal.write({ type: 'wait', ...call, at: Date.now() }),
+  );
 
   const worker = createWorker(observer.queue, [pedido], {
     leaseMs,

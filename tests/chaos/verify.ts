@@ -1,5 +1,14 @@
-import type { EffectEntry, Evidence, JournalEntry, StoredExecution, WorkerExit } from './evidence.js';
-import { expectedOutput, type PedidoInput, STEPS } from './pedido.js';
+import { isDeepStrictEqual } from 'node:util';
+import type {
+  EffectEntry,
+  Evidence,
+  JournalEntry,
+  StoredEvent,
+  StoredExecution,
+  StoredSignal,
+  WorkerExit,
+} from './evidence.js';
+import { expectedOutput, type PedidoInput, SIGNAL_KEY, SLEEP_KEY, STEPS } from './pedido.js';
 
 /** As garantias do motor, com o texto usado no relatório. */
 export const RULES = {
@@ -9,6 +18,9 @@ export const RULES = {
   'gapless-seq': 'Histórico sem lacunas',
   'token-grows': 'Token de lease sempre cresce',
   'no-overlap': 'Nenhuma tentativa sobreposta',
+  'wait-on-time': 'Nenhuma espera termina antes da hora',
+  'signal-delivered': 'Todo sinal aceito chega ao workflow',
+  'wait-once': 'Nenhuma espera ou sinal é consumido duas vezes',
   'final-result': 'Toda execução termina com o resultado certo',
   integrity: 'Banco íntegro (integrity_check)',
   'unexpected-failure': 'Nenhuma falha além das provocadas',
@@ -37,6 +49,18 @@ export interface Stats {
   /** Vezes em que um worker vivo foi barrado por ter perdido o lease. */
   readonly lostLeases: number;
   readonly busyWarnings: number;
+  /** Vezes em que uma execução soltou o lease para esperar. */
+  readonly suspensions: number;
+  /** Execuções suspensas que voltaram à fila antes do prazo, por causa de um sinal. */
+  readonly wokenBySignal: number;
+  /** Sinais aceitos antes de o workflow chegar à espera. */
+  readonly earlySignals: number;
+  /** Esperas por sinal encerradas pelo prazo. */
+  readonly timeouts: number;
+  readonly duplicateSignals: number;
+  readonly lateSignals: number;
+  /** Esperas em que o lease venceu entre o começo e o fim: o worker caiu ou travou antes de suspender ou ao acordar. */
+  readonly interruptedWaits: number;
 }
 
 export interface Verdict {
@@ -55,7 +79,7 @@ const LEASE_EXPIRED = 'LeaseExpiredError';
  * A comparação usa posições do histórico e tokens, e não horários, porque dois processos podem gravar no mesmo
  * milissegundo. Dados ausentes também são violação: um log vazio não prova nada.
  */
-export function verify({ inputs, executions, journal, exits, corruption }: Evidence): Verdict {
+export function verify({ inputs, executions, signals, journal, exits, corruption }: Evidence): Verdict {
   const violations: Violation[] = corruption.map((message) => ({ rule: 'integrity', message }));
   const effects = journal.filter((entry) => entry.type === 'effect');
 
@@ -73,12 +97,18 @@ export function verify({ inputs, executions, journal, exits, corruption }: Evide
     journal.filter((entry) => 'executionId' in entry),
     (entry) => entry.executionId,
   );
+  const signalsById = groupBy(signals, ({ executionId }) => executionId);
+  const waits: WaitStats[] = [];
   for (const execution of executions) {
     const report = (rule: Rule, message: string) => violations.push({ rule, executionId: execution.id, message });
     const input = inputsById.get(execution.id);
+    const entries = journalById.get(execution.id) ?? [];
     if (input === undefined) report('final-result', 'ninguém pediu esta execução');
-    else verifyResult(execution, input, report);
-    verifyHistory(execution, journalById.get(execution.id) ?? [], report);
+    else {
+      verifyResult(execution, input, entries, report);
+      waits.push(...verifyWaits(execution, input, entries, signalsById.get(execution.id) ?? [], report));
+    }
+    verifyHistory(execution, entries, report);
   }
 
   const effectsByStep = groupBy(effects, ({ executionId, stepKey }) => JSON.stringify([executionId, stepKey]));
@@ -104,6 +134,13 @@ export function verify({ inputs, executions, journal, exits, corruption }: Evide
       recordedFailures: count(failures, (name) => name !== LEASE_EXPIRED),
       lostLeases: count(journal, (entry) => entry.type === 'warning' && entry.name === 'LeaseLostError'),
       busyWarnings: count(journal, (entry) => entry.type === 'warning' && isBusyWarning(entry.name)),
+      suspensions: count(events, ({ type }) => type === 'ATTEMPT_SUSPENDED'),
+      wokenBySignal: count(waits, (wait) => wait.wokenBySignal),
+      earlySignals: count(waits, (wait) => wait.earlySignal),
+      timeouts: count(waits, (wait) => wait.timedOut),
+      duplicateSignals: count(journal, (entry) => entry.type === 'signal' && entry.outcome === 'duplicate'),
+      lateSignals: count(journal, (entry) => entry.type === 'signal' && entry.outcome === 'late'),
+      interruptedWaits: count(waits, (wait) => wait.interrupted),
     },
   };
 }
@@ -115,20 +152,136 @@ export function isExpectedExit({ killed, signal }: WorkerExit): boolean {
 
 type Report = (rule: Rule, message: string) => void;
 
-function verifyResult(execution: StoredExecution, input: PedidoInput, report: Report): void {
+function verifyResult(
+  execution: StoredExecution,
+  input: PedidoInput,
+  journal: readonly JournalEntry[],
+  report: Report,
+): void {
   const { status, leaseExpiresAt, events } = execution;
   if (status !== 'COMPLETED') report('final-result', `terminou o teste com status ${status}`);
   if (leaseExpiresAt !== null) report('final-result', 'terminou o teste com o lease preso');
 
+  const expected = expectedOutput(input, acceptedSignals(journal)[0]?.value);
   const last = events.at(-1);
   if (last?.type !== 'WORKFLOW_COMPLETED') {
     report('final-result', `o último evento é ${last?.type ?? 'nenhum'}`);
-  } else if (last.payload !== String(expectedOutput(input))) {
-    report('final-result', `o resultado é ${last.payload}, e deveria ser ${expectedOutput(input)}`);
+  } else if (last.payload !== String(expected)) {
+    report('final-result', `o resultado é ${last.payload}, e deveria ser ${expected}`);
   }
 
   const completed = events.filter((event) => event.type === 'STEP_COMPLETED').map((event) => event.stepKey);
   if (completed.join() !== STEPS.join()) report('final-result', `os passos concluídos são [${completed.join(', ')}]`);
+}
+
+function acceptedSignals(journal: readonly JournalEntry[]) {
+  return journal.filter((entry) => entry.type === 'signal').filter(({ outcome }) => outcome === 'accepted');
+}
+
+interface WaitStats {
+  readonly wokenBySignal: boolean;
+  readonly earlySignal: boolean;
+  readonly timedOut: boolean;
+  readonly interrupted: boolean;
+}
+
+/** Confere cada espera contra o que o workflow anotou ao passar por ela e o que quem enviou os sinais anotou. */
+function verifyWaits(
+  execution: StoredExecution,
+  { esperas }: PedidoInput,
+  journal: readonly JournalEntry[],
+  storedSignals: readonly StoredSignal[],
+  report: Report,
+): WaitStats[] {
+  const accepted = acceptedSignals(journal);
+  if (accepted.length > 1) report('wait-once', `${accepted.length} sinais foram aceitos para a mesma espera`);
+  const sent = accepted.map(({ key, value }) => `${key}=${value}`).join();
+  const stored = storedSignals.map(({ key, payload }) => `${key}=${payload}`).join();
+  if (sent !== stored) report('signal-delivered', `o motor aceitou [${sent}], mas o banco guarda [${stored}]`);
+  if (esperas === undefined) return [];
+
+  return [
+    verifyWait(execution, SLEEP_KEY, esperas.separacaoMs, journal, report),
+    verifyWait(execution, SIGNAL_KEY, esperas.prazoMs, journal, report),
+  ].filter((stats) => stats !== undefined);
+}
+
+function verifyWait(
+  { events }: StoredExecution,
+  key: string,
+  durationMs: number,
+  journal: readonly JournalEntry[],
+  report: Report,
+): WaitStats | undefined {
+  const [started, completed] = (['WAIT_STARTED', 'WAIT_COMPLETED'] as const).map((type) => {
+    const found = events.filter((event) => event.type === type && event.stepKey === key);
+    if (found.length === 0) report('signal-delivered', `falta ${type} de "${key}" no histórico`);
+    if (found.length > 1) report('wait-once', `há ${found.length} ${type} de "${key}" no histórico`);
+    return found[0];
+  });
+  const log = journal.filter((entry) => entry.type === 'wait').filter((entry) => entry.key === key);
+  const passages = log.filter(({ moment }) => moment === 'after');
+  if (passages.length === 0) report('signal-delivered', `o workflow nunca passou de "${key}"`);
+  if (started === undefined || completed === undefined) return undefined;
+  const { until } = JSON.parse(started.payload ?? '{}') as { until: number };
+
+  // O workflow chegou à espera antes de a hora ser calculada, então ela não pode ser menor que isto.
+  const reachedAt = Math.min(...log.filter(({ moment }) => moment === 'before').map(({ at }) => at));
+  if (!(until >= reachedAt + durationMs)) {
+    report('wait-on-time', `"${key}" ia até ${until}, mas começou em ${reachedAt} e dura ${durationMs} ms`);
+  }
+
+  const [signal] = key === SIGNAL_KEY ? acceptedSignals(journal) : [];
+  for (const { at, result } of passages) {
+    if (result?.received !== true && at < until) {
+      report('wait-on-time', `o workflow passou de "${key}" ${until - at} ms antes da hora`);
+    }
+    if (!isDeepStrictEqual(result, passages[0]?.result)) {
+      report('wait-once', `"${key}" devolveu ${JSON.stringify(passages[0]?.result)} e depois ${JSON.stringify(result)}`);
+    }
+    if (key !== SIGNAL_KEY) continue;
+    const expected = signal === undefined ? { received: false } : { received: true, value: signal.value };
+    if (!isDeepStrictEqual(result, expected)) {
+      report('signal-delivered', `"${key}" devolveu ${JSON.stringify(result)}, e deveria ser ${JSON.stringify(expected)}`);
+    }
+  }
+
+  let wokenBySignal = false;
+  const span = events.filter(({ seq }) => seq > started.seq && seq < completed.seq);
+  for (const [index, { type }] of span.entries()) {
+    const next = span[index + 1];
+    if (type !== 'ATTEMPT_SUSPENDED' || next === undefined || next.createdAt >= until) continue;
+    if (signal !== undefined && signal.sentAt <= next.createdAt) wokenBySignal = true;
+    else report('wait-on-time', `seq ${next.seq}: a execução voltou à fila ${until - next.createdAt} ms antes da hora`);
+  }
+  if (key === SIGNAL_KEY) verifyDeadline(journal, started, until, events, report);
+
+  return {
+    wokenBySignal,
+    earlySignal: signal !== undefined && signal.answeredAt < started.createdAt,
+    timedOut: passages[0]?.result?.received === false,
+    interrupted: span.some(({ type, payload }) => type === 'ATTEMPT_FAILED' && failureName(payload) === LEASE_EXPIRED),
+  };
+}
+
+/** Um sinal é aceito até o prazo e recusado a partir dele, tenha ou não algum worker notado que venceu. */
+function verifyDeadline(
+  journal: readonly JournalEntry[],
+  started: StoredEvent,
+  until: number,
+  events: readonly StoredEvent[],
+  report: Report,
+): void {
+  const finishedAt = events.find(({ type }) => type === 'WORKFLOW_COMPLETED')?.createdAt ?? Number.POSITIVE_INFINITY;
+  for (const entry of journal) {
+    if (entry.type !== 'signal') continue;
+    if (entry.outcome === 'accepted' && entry.sentAt >= until && entry.sentAt > started.createdAt) {
+      report('signal-delivered', `um sinal foi aceito ${entry.sentAt - until} ms depois do prazo`);
+    }
+    if (entry.outcome === 'late' && entry.answeredAt < Math.min(until, finishedAt)) {
+      report('signal-delivered', `um sinal foi recusado ${until - entry.answeredAt} ms antes do prazo`);
+    }
+  }
 }
 
 interface Attempt {
@@ -171,7 +324,7 @@ function verifyHistory(execution: StoredExecution, journal: readonly JournalEntr
         report('no-overlap', `seq ${seq}: ${type} fora de qualquer tentativa`);
       } else if (type === 'ATTEMPT_FAILED') {
         current.end = { failure: failureName(payload), at: createdAt };
-      } else if (type === 'WORKFLOW_COMPLETED') {
+      } else if (type === 'WORKFLOW_COMPLETED' || type === 'ATTEMPT_SUSPENDED') {
         current.end = { at: createdAt };
       }
     }

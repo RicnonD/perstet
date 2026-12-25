@@ -79,6 +79,37 @@ export class ExecutionNotFoundError extends Error {
   }
 }
 
+/**
+ * A rodada chegou a uma espera que ainda não terminou. Não é uma falha: a espera está gravada, e a execução continua
+ * em uma nova rodada. Um worker cuida disso sozinho. Só quem chama `runExecution` diretamente recebe este erro.
+ */
+export class ExecutionSuspendedError extends Error {
+  override readonly name = 'ExecutionSuspendedError';
+
+  constructor(
+    readonly executionId: string,
+    readonly waitKey: string,
+    /** Hora em que a espera acaba, em milissegundos desde 1970, ou `null` se só um sinal a encerra. */
+    readonly until: number | null,
+  ) {
+    const limit = until === null ? 'sem prazo' : `até ${new Date(until).toISOString()}`;
+    super(`A execução "${executionId}" está suspensa na espera "${waitKey}", ${limit}.`);
+  }
+}
+
+/** O sinal chegou tarde: ninguém mais vai recebê-lo, e ele não foi gravado. */
+export class SignalTooLateError extends Error {
+  override readonly name = 'SignalTooLateError';
+
+  constructor(
+    readonly executionId: string,
+    readonly signalKey: string,
+    reason: string,
+  ) {
+    super(`O sinal "${signalKey}" não foi aceito pela execução "${executionId}": ${reason}.`);
+  }
+}
+
 /** A execução pertence a outro workflow. */
 export class WorkflowMismatchError extends Error {
   override readonly name = 'WorkflowMismatchError';
@@ -92,26 +123,41 @@ export class WorkflowMismatchError extends Error {
   }
 }
 
-/** Os passos chamados pelo workflow divergem dos que estão no histórico. */
+/** O que ocupa uma posição na sequência do workflow. */
+export type OperationKind = 'step' | 'sleep' | 'signal';
+
+const OPERATION_NAMES: Readonly<Record<OperationKind, string>> = {
+  step: 'o passo',
+  sleep: 'a espera',
+  signal: 'a espera pelo sinal',
+};
+
+/** Os passos e as esperas chamados pelo workflow divergem dos que estão no histórico. */
 export class NonDeterminismError extends Error {
   override readonly name = 'NonDeterminismError';
 
   constructor(
     readonly executionId: string,
-    /** Posição do passo divergente, a partir de 1. */
+    /** Posição da divergência, a partir de 1. Passos e esperas contam na mesma sequência. */
     readonly position: number,
-    /** Chave do passo no histórico. */
+    /** Chave do passo ou da espera no histórico. */
     readonly expected: string,
-    /** Chave usada pelo workflow, ou `undefined` se ele terminou antes desse passo. */
+    /** Chave usada pelo workflow, ou `undefined` se ele terminou antes dessa posição. */
     readonly actual: string | undefined,
+    readonly expectedKind: OperationKind,
+    readonly actualKind: OperationKind | undefined,
   ) {
-    const divergence = actual === undefined ? 'o workflow terminou antes dele' : `o workflow chamou "${actual}"`;
+    const divergence =
+      actualKind === undefined
+        ? 'o workflow terminou antes disso'
+        : `o workflow chamou ${OPERATION_NAMES[actualKind]} "${actual}"`;
     super(
-      `Não-determinismo na execução "${executionId}": o passo ${position} do histórico é "${expected}", mas ${divergence}.`,
+      `Não-determinismo na execução "${executionId}": a posição ${position} do histórico é ${OPERATION_NAMES[expectedKind]} "${expected}", mas ${divergence}.`,
     );
   }
 }
 
+/** Uma chave se repetiu. Passos e esperas dividem as mesmas chaves. */
 export class DuplicateStepKeyError extends Error {
   override readonly name = 'DuplicateStepKeyError';
 
@@ -119,11 +165,11 @@ export class DuplicateStepKeyError extends Error {
     readonly executionId: string,
     readonly stepKey: string,
   ) {
-    super(`A chave de passo "${stepKey}" foi usada mais de uma vez na execução "${executionId}".`);
+    super(`A chave "${stepKey}" foi usada por mais de um passo ou espera na execução "${executionId}".`);
   }
 }
 
-/** Um passo foi chamado em paralelo, dentro de outro, sem `await` ou depois do fim do workflow. */
+/** Um passo ou uma espera foi chamado em paralelo, dentro de outro passo, sem `await` ou depois do fim da rodada. */
 export class ConcurrentStepError extends Error {
   override readonly name = 'ConcurrentStepError';
 
@@ -133,7 +179,7 @@ export class ConcurrentStepError extends Error {
     reason: string,
   ) {
     super(
-      `Passo "${stepKey}" fora de sequência na execução "${executionId}": ${reason}. Aguarde cada passo com await antes de seguir.`,
+      `"${stepKey}" fora de sequência na execução "${executionId}": ${reason}. Aguarde cada passo ou espera com await antes de seguir.`,
     );
   }
 }

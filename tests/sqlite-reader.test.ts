@@ -60,6 +60,7 @@ describe('leitura', () => {
         createdAt,
         nextAttemptAt: createdAt,
         leaseExpiresAt: clock.now() + LEASE_MS,
+        wait: null,
       },
       {
         id: 'a',
@@ -68,7 +69,45 @@ describe('leitura', () => {
         createdAt: clock.now(),
         nextAttemptAt: clock.now(),
         leaseExpiresAt: null,
+        wait: null,
       },
+    ]);
+  });
+
+  it('diz o que uma execução suspensa espera, só enquanto ela espera', () => {
+    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    const wait = { kind: 'signal', until: clock.now() + 1_000 } as const;
+    const { store: held } = acquire();
+    held.appendEvent('a', 3, { type: 'WAIT_STARTED', stepKey: 'aprovacao', payload: JSON.stringify(wait) });
+    expect(read().listExecutions()).toMatchObject([{ wait: null }]);
+
+    held.settleWait('a', 4, 'aprovacao', wait);
+
+    expect(read().listExecutions()).toMatchObject([{ wait: { key: 'aprovacao', ...wait } }]);
+    expect(read().findExecution('a')).toMatchObject({ wait: { key: 'aprovacao', ...wait } });
+    clock.freeze(1_000);
+    acquire();
+    expect(read().listExecutions()).toMatchObject([{ wait: null }]);
+  });
+
+  it('lista os sinais que o workflow ainda não recebeu, por ordem de chegada', () => {
+    store.createExecution({ id: 'a', workflowName: 'pedido', input: null });
+    store.createExecution({ id: 'b', workflowName: 'pedido', input: null });
+    // Uma espera por tempo com a mesma chave não recebe sinal nenhum.
+    for (const kind of ['signal', 'sleep'] as const) {
+      const key = `de-${kind}`;
+      store.recordSignal('a', key, `"${kind}"`);
+      const seq = (store.loadExecution('a')?.events.length ?? 0) + 1;
+      store.appendEvent('a', seq, { type: 'WAIT_STARTED', stepKey: key, payload: JSON.stringify({ kind, until: 0 }) });
+      store.settleWait('a', seq + 1, key, { kind, until: 0 });
+    }
+    clock.freeze(5);
+    store.recordSignal('a', 'aprovacoa', null);
+    store.recordSignal('b', 'outra', null);
+
+    expect(read().findExecution('a')?.unusedSignals).toEqual([
+      { key: 'de-sleep', payload: '"sleep"', receivedAt: clock.now() - 5 },
+      { key: 'aprovacoa', payload: null, receivedAt: clock.now() },
     ]);
   });
 
@@ -187,7 +226,7 @@ describe('caminhos e bancos recusados', () => {
   it('o banco de outro programa, mesmo com o mesmo número de versão', () => {
     const path = join(directory, 'outro.db');
     const other = openDatabase(path);
-    other.exec('CREATE TABLE clientes (nome TEXT); PRAGMA user_version = 2');
+    other.exec('CREATE TABLE clientes (nome TEXT); PRAGMA user_version = 3');
     other.close();
 
     expect(() => openReader(path)).toThrow('não é um banco deste motor');
@@ -199,7 +238,7 @@ describe('caminhos e bancos recusados', () => {
   ])('um schema de versão %s', (_name, version, advice) => {
     db.pragma(`user_version = ${version}`);
 
-    expect(() => openReader(file)).toThrow(`está na versão ${version} do schema, e esta consulta lê a 2. ${advice}`);
+    expect(() => openReader(file)).toThrow(`está na versão ${version} do schema, e esta consulta lê a 3. ${advice}`);
     expect(db.pragma('user_version', { simple: true })).toBe(version);
   });
 

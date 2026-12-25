@@ -1,10 +1,17 @@
 import { statSync } from 'node:fs';
 import Database from 'better-sqlite3';
+import type { Payload } from '../core/serialization.js';
 import type { ExecutionEvent } from '../core/store.js';
+import type { Wait } from '../core/wait.js';
 import type { AttemptFailed, Failure } from '../worker/queue.js';
 import type { SqliteDatabase } from './database.js';
 import { SCHEMA_VERSION } from './schema.js';
 import { type EventRow, toEvent } from './sqlite-store.js';
+
+/** A espera em que uma execução está suspensa. */
+export interface CurrentWait extends Wait {
+  readonly key: string;
+}
 
 export interface ExecutionSummary {
   readonly id: string;
@@ -15,6 +22,8 @@ export interface ExecutionSummary {
   readonly nextAttemptAt: number;
   /** `null` se nenhum worker está com a execução. */
   readonly leaseExpiresAt: number | null;
+  /** `null` se ela não está suspensa em uma espera. */
+  readonly wait: CurrentWait | null;
 }
 
 export interface TimelineEntry {
@@ -23,8 +32,16 @@ export interface TimelineEntry {
   readonly event: ExecutionEvent;
 }
 
+export interface UnusedSignal {
+  readonly key: string;
+  readonly payload: Payload;
+  readonly receivedAt: number;
+}
+
 export interface ExecutionDetails extends ExecutionSummary {
   readonly timeline: readonly TimelineEntry[];
+  /** Sinais guardados que o workflow não recebeu, ou ainda não. Uma chave errada aparece aqui. */
+  readonly unusedSignals: readonly UnusedSignal[];
 }
 
 export interface DeadLetter {
@@ -52,8 +69,20 @@ export class UnreadableDatabaseError extends Error {
 
 const SUMMARY_COLUMNS = `
   id, workflow_name AS workflowName, status, created_at AS createdAt, next_attempt_at AS nextAttemptAt,
-  lease_expires_at AS leaseExpiresAt
+  lease_expires_at AS leaseExpiresAt, wait_key AS waitKey, (
+    SELECT payload FROM events WHERE execution_id = executions.id AND step_key = wait_key AND type = 'WAIT_STARTED'
+  ) AS waitPayload
 `;
+
+interface SummaryRow extends Omit<ExecutionSummary, 'wait'> {
+  readonly waitKey: string | null;
+  readonly waitPayload: string | null;
+}
+
+function toSummary({ waitKey, waitPayload, ...execution }: SummaryRow): ExecutionSummary {
+  if (waitKey === null) return { ...execution, wait: null };
+  return { ...execution, wait: { key: waitKey, ...(JSON.parse(waitPayload as string) as Wait) } };
+}
 
 /**
  * Abre um banco existente só para leitura. Ao contrário de `openDatabase` com `createSqliteStore`, não cria o
@@ -104,13 +133,21 @@ function assertEngineSchema(db: SqliteDatabase, path: string): void {
 }
 
 function createReader(db: SqliteDatabase): ExecutionReader {
-  const selectExecutions = db.prepare<[], ExecutionSummary>(`SELECT ${SUMMARY_COLUMNS} FROM executions ORDER BY rowid`);
-  const selectExecution = db.prepare<[string], ExecutionSummary>(
+  const selectExecutions = db.prepare<[], SummaryRow>(`SELECT ${SUMMARY_COLUMNS} FROM executions ORDER BY rowid`);
+  const selectExecution = db.prepare<[string], SummaryRow>(
     `SELECT ${SUMMARY_COLUMNS} FROM executions WHERE id = ?`,
   );
   const selectEvents = db.prepare<[string], EventRow & { readonly seq: number; readonly created_at: number }>(
     'SELECT seq, type, step_key, payload, created_at FROM events WHERE execution_id = ? ORDER BY seq',
   );
+  const selectUnusedSignals = db.prepare<[string], UnusedSignal>(`
+    SELECT signal_key AS key, payload, created_at AS receivedAt FROM signals
+    WHERE execution_id = ? AND NOT EXISTS (
+      SELECT 1 FROM events WHERE execution_id = signals.execution_id AND step_key = signal_key
+        AND type = 'WAIT_COMPLETED' AND json_extract(events.payload, '$.received')
+    )
+    ORDER BY created_at, rowid
+  `);
   const selectDeadLetters = db.prepare<[], Omit<DeadLetter, 'failure'> & { readonly payload: string }>(`
     SELECT executions.id, workflow_name AS workflowName, failed.created_at AS failedAt, failed.payload
     FROM executions JOIN events AS failed ON failed.execution_id = executions.id
@@ -127,11 +164,11 @@ function createReader(db: SqliteDatabase): ExecutionReader {
     const timeline = selectEvents
       .all(executionId)
       .map((row) => ({ seq: row.seq, at: row.created_at, event: toEvent(row) }));
-    return { ...execution, timeline };
+    return { ...toSummary(execution), timeline, unusedSignals: selectUnusedSignals.all(executionId) };
   });
 
   return {
-    listExecutions: () => selectExecutions.all(),
+    listExecutions: () => selectExecutions.all().map(toSummary),
     findExecution: (executionId) => findExecution(executionId),
     listDeadLetters: () =>
       selectDeadLetters
