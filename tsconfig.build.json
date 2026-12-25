@@ -1,0 +1,9 @@
+{
+  // Gera a biblioteca, a CLI e os exemplos em `dist/` (ADR 0007).
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true
+  },
+  "include": ["src/**/*.ts", "examples/**/*.ts"]
+}

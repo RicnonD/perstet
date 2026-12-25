@@ -1,6 +1,6 @@
 # ADR 0005: Política de lease, retry e dead-letter do worker
 
-- **Status:** aceito
+- **Status:** aceito, complementado pelo [ADR 0007](0007-cli-read-only-access-and-build.md)
 - **Data:** 2026-12-25
 
 ## Contexto
@@ -91,7 +91,8 @@ O estado da fila (`status`, `attempts`, `next_attempt_at`, `lease_token`, `lease
   atrasa a retomada em até `leaseMs`.
 - **Cada worker roda uma execução por vez.** Mais paralelismo exige mais workers.
 - **Mensagens de erro ficam no banco.** Quem escreve o passo não deve pôr segredos na mensagem.
-- Não há função para listar as execuções em `DEAD_LETTER`. Por enquanto, a consulta é por SQL.
+- `ExecutionQueue` não lista as execuções em `DEAD_LETTER`. A consulta fica na CLI, com `dlq`
+  ([ADR 0007](0007-cli-read-only-access-and-build.md)).
 
 ## Alternativas descartadas
 

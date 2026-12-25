@@ -1,7 +1,11 @@
 node_modules/
+dist/
 
 # Bancos SQLite locais e seus arquivos auxiliares do modo WAL
 *.db
 *.db-shm
 *.db-wal
 *.db-journal
+
+# Memória do gateway simulado em examples/queda.ts
+examples/queda-gateway.json

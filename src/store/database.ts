@@ -64,7 +64,12 @@ function retryWhileBusy<T>(timeoutMs: number, operation: () => T): T {
 
 /** Inclui variações como `SQLITE_BUSY_RECOVERY`, que ocorre quando outro processo recupera o WAL após uma queda. */
 export function isBusy(error: unknown): boolean {
-  return error instanceof Database.SqliteError && error.code.startsWith('SQLITE_BUSY');
+  return isSqliteError(error) && error.code.startsWith('SQLITE_BUSY');
+}
+
+/** Permite reconhecer uma falha do SQLite fora de `src/store/`, sem importar o driver. */
+export function isSqliteError(error: unknown): error is Error & { readonly code: string } {
+  return error instanceof Database.SqliteError;
 }
 
 /** Pausa a thread, como o próprio `busy_timeout` faz: `openDatabase` é síncrono. */

@@ -5,10 +5,21 @@
   "description": "Durable Execution Engine (DEE): workflows que sobrevivem a quedas de processo, em TypeScript + SQLite, 100% local.",
   "license": "MIT",
   "type": "module",
+  "exports": {
+    "types": "./dist/src/index.d.ts",
+    "default": "./dist/src/index.js"
+  },
+  "bin": {
+    "perstet": "dist/src/cli/main.js"
+  },
   "engines": {
     "node": ">=22.12.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "cli": "tsc -p tsconfig.build.json && node dist/src/cli/main.js",
+    "example:simples": "tsc -p tsconfig.build.json && node dist/examples/simples.js",
+    "example:queda": "tsc -p tsconfig.build.json && node dist/examples/queda.js",
     "test": "vitest run",
     "test:chaos": "tsc -p tsconfig.chaos.json --outDir node_modules/.cache/dee-chaos && node node_modules/.cache/dee-chaos/tests/chaos/main.js",
     "typecheck": "tsc --noEmit"
