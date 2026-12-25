@@ -9,6 +9,7 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:chaos": "tsc -p tsconfig.chaos.json --outDir node_modules/.cache/dee-chaos && node node_modules/.cache/dee-chaos/tests/chaos/main.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -1,0 +1,11 @@
+{
+  // Gera o JavaScript dos processos filhos do teste de queda e do teste de caos (ADR 0006).
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    // Os tipos são conferidos por `npm run typecheck`. Aqui, só interessa gerar os arquivos rápido.
+    "noCheck": true,
+    "rootDir": "."
+  },
+  "include": ["tests/chaos/**/*.ts", "tests/support/*-child.ts"]
+}
