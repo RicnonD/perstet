@@ -32,6 +32,27 @@ const MIGRATIONS: readonly string[] = [
   CREATE TRIGGER events_reject_delete BEFORE DELETE ON events
     BEGIN SELECT RAISE(ABORT, 'events é append-only'); END;
   `,
+  `
+  -- Estado operacional da fila. Ao contrário de events, é atualizado no lugar (ADR 0001).
+  -- PENDING inclui a execução em andamento: quem diz se ela tem dono é lease_expires_at.
+  ALTER TABLE executions ADD COLUMN status TEXT NOT NULL DEFAULT 'PENDING'
+    CHECK (status IN ('PENDING', 'COMPLETED', 'DEAD_LETTER'));
+  -- Tentativas seguidas sem concluir nenhum passo, contando a que está em andamento.
+  ALTER TABLE executions ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE executions ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0;
+  -- Cresce a cada aquisição e nunca volta. O lease só vale enquanto lease_expires_at não é NULL.
+  ALTER TABLE executions ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE executions ADD COLUMN lease_expires_at INTEGER;
+
+  UPDATE executions SET
+    next_attempt_at = created_at,
+    status = CASE
+      WHEN EXISTS (SELECT 1 FROM events WHERE execution_id = executions.id AND type = 'WORKFLOW_COMPLETED')
+      THEN 'COMPLETED' ELSE 'PENDING'
+    END;
+
+  CREATE INDEX executions_pending ON executions (next_attempt_at) WHERE status = 'PENDING';
+  `,
 ];
 
 /** Cria ou atualiza o schema. Se qualquer parte falhar, o banco fica como estava. */

@@ -141,6 +141,16 @@ describe('openDatabase em arquivo', () => {
     }
   });
 
+  it('espera também enquanto outro processo recupera o WAL depois de uma queda', () => {
+    vi.spyOn(Database.prototype, 'pragma').mockImplementationOnce(() => {
+      throw new Database.SqliteError('database is locked', 'SQLITE_BUSY_RECOVERY');
+    });
+
+    const db = track(openDatabase(file));
+
+    expect(readPragma(db, 'journal_mode')).toBe('wal');
+  });
+
   it('desiste de ativar o WAL quando o busyTimeoutMs vence', () => {
     track(new Database(file)).exec('BEGIN IMMEDIATE');
     const startedAt = performance.now();

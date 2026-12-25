@@ -1,6 +1,6 @@
 # ADR 0003: Workers com lease, retry e dead-letter
 
-- **Status:** aceito (implementação na Fase 3)
+- **Status:** aceito, complementado pelo [ADR 0005](0005-worker-lease-and-retry-policy.md)
 - **Data:** 2026-12-25
 
 ## Contexto
@@ -52,8 +52,7 @@ o token do worker ainda é o atual.
 - **Manter uma transação aberta durante o passo:** bloquearia todas as outras gravações do banco.
 - **Retry imediato e ilimitado:** sobrecarrega o serviço que já está falhando e esconde erros permanentes.
 
-## Em aberto para a Fase 3
+## Questões resolvidas na Fase 3
 
-- Duração do lease e renovação durante passos longos.
-- Base, teto e jitter do backoff, e limite padrão de tentativas.
-- Como distinguir falha transitória de falha permanente.
+O [ADR 0005](0005-worker-lease-and-retry-policy.md) define a duração e a renovação do lease, os números do backoff, o
+limite de tentativas e como distinguir falha transitória de permanente.
