@@ -1,5 +1,5 @@
 {
-  // Gera o JavaScript que os testes rodam como processo: workers (ADR 0006), CLI e exemplos (ADR 0007).
+  // Gera o JavaScript que os testes rodam como processo: workers (ADR 0006), medição, CLI e exemplos (ADR 0007).
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,
@@ -7,5 +7,5 @@
     "noCheck": true,
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "examples/**/*.ts", "tests/chaos/**/*.ts", "tests/support/*-child.ts"]
+  "include": ["src/**/*.ts", "examples/**/*.ts", "tests/chaos/**/*.ts", "tests/bench/**/*.ts", "tests/support/*-child.ts"]
 }

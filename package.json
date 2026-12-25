@@ -23,6 +23,7 @@
     "example:espera": "tsc -p tsconfig.build.json && node dist/examples/espera.js",
     "test": "vitest run",
     "test:chaos": "tsc -p tsconfig.chaos.json --outDir node_modules/.cache/dee-chaos && node node_modules/.cache/dee-chaos/tests/chaos/main.js",
+    "bench": "tsc -p tsconfig.chaos.json --outDir node_modules/.cache/dee-bench && node node_modules/.cache/dee-bench/tests/bench/main.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
