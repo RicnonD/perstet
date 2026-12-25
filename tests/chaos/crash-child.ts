@@ -1,9 +1,10 @@
+import { sendSignal } from '../../src/core/signal.js';
 import { openDatabase } from '../../src/store/database.js';
 import { createSqliteStore } from '../../src/store/sqlite-store.js';
 import { createWorker } from '../../src/worker/worker.js';
 import { Journal } from './evidence.js';
 import { observe } from './observe.js';
-import { createPedido } from './pedido.js';
+import { createPedido, SIGNAL_KEY } from './pedido.js';
 import { runAsChild } from './processes.js';
 
 export interface CrashChildConfig {
@@ -15,8 +16,12 @@ export interface CrashChildConfig {
   /**
    * Onde o processo se mata: `before` ou `after`, seguido do evento, por exemplo `after STEP_COMPLETED cobrar`.
    * `inside` é dentro da transação, com o evento gravado e a fila ainda não. `effect cobrar` é logo depois do efeito.
+   *
+   * No envio de um sinal, `inside signal` é com a execução já de volta à fila e o sinal ainda não gravado.
    */
   readonly crashAt?: string;
+  /** Em vez de rodar um worker, envia a aprovação desta execução. */
+  readonly approve?: { readonly executionId: string; readonly value: number };
 }
 
 runAsChild(async (config: CrashChildConfig) => {
@@ -39,19 +44,28 @@ runAsChild(async (config: CrashChildConfig) => {
       SELECT reach((
         SELECT concat_ws(' ', 'inside', type, step_key) FROM events WHERE execution_id = NEW.id ORDER BY seq DESC LIMIT 1
       ));
+    END;
+    CREATE TEMP TRIGGER crash_inside_signal BEFORE INSERT ON main.signals BEGIN
+      SELECT reach('inside signal');
     END
   `);
 
-  const observer = observe(db, store, journal, (moment, event) => {
-    reach([moment, event.type, ...('stepKey' in event ? [event.stepKey] : [])].join(' '));
-  });
-  const pedido = createPedido((call) => {
-    observer.recordEffect(call, observer.startedStep(call.executionId));
-    reach(`effect ${call.stepKey}`);
-  });
-
-  const outcome = await createWorker(observer.queue, [pedido], { leaseMs: config.leaseMs }).runOnce();
-  if (outcome !== 'completed') throw new Error(`A execução terminou como "${outcome}".`);
+  if (config.approve !== undefined) {
+    const { executionId, value } = config.approve;
+    sendSignal(store, executionId, SIGNAL_KEY, value);
+    reach('after signal');
+  } else {
+    const observer = observe(db, store, journal, (moment, write) => reach(`${moment} ${write}`));
+    const pedido = createPedido(
+      (call) => {
+        observer.recordEffect(call, observer.startedStep(call.executionId));
+        reach(`effect ${call.stepKey}`);
+      },
+      (call) => journal.write({ type: 'wait', ...call, at: config.now }),
+    );
+    const outcome = await createWorker(observer.queue, [pedido], { leaseMs: config.leaseMs }).runOnce();
+    if (outcome !== 'completed' && outcome !== 'suspended') throw new Error(`A execução terminou como "${outcome}".`);
+  }
   journal.close();
   db.close();
 });

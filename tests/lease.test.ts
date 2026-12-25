@@ -204,6 +204,8 @@ describe('worker que perdeu o lease', () => {
   it.each<[string, (lease: Lease) => void]>([
     ['gravar no histórico', (lease) => lease.store.appendEvent('exec-1', 5, { type: 'STEP_STARTED', stepKey: 'a' })],
     ['concluir o workflow', (lease) => lease.store.appendEvent('exec-1', 5, { type: 'WORKFLOW_COMPLETED', payload: null })],
+    ['concluir uma espera', (lease) => void lease.store.settleWait('exec-1', 5, 'a', { kind: 'sleep', until: 0 })],
+    ['suspender em uma espera', (lease) => void lease.store.settleWait('exec-1', 5, 'a', { kind: 'signal', until: null })],
     ['renovar', (lease) => lease.renew()],
     ['agendar uma nova tentativa', (lease) => lease.retryIn(0, failure)],
     ['mandar para dead-letter', (lease) => lease.deadLetter(failure)],
@@ -239,6 +241,61 @@ describe('worker que perdeu o lease', () => {
   });
 });
 
+describe('suspensão', () => {
+  const forever = { kind: 'signal', until: null } as const;
+
+  it('solta o lease, e a execução não é entregue a ninguém até acordar', () => {
+    create('exec-1');
+    const lease = acquire();
+
+    expect(lease.store.settleWait('exec-1', 3, 'a', { kind: 'sleep', until: clock.now() + 1_000 })).toBeUndefined();
+
+    expect(leaseExpiresAt('exec-1')).toBeNull();
+    expect(readHistory(store, 'exec-1')).toEqual(['WORKFLOW_STARTED', 'ATTEMPT_STARTED', 'ATTEMPT_SUSPENDED']);
+    clock.freeze(999);
+    expect(store.acquire(options)).toBeUndefined();
+    clock.freeze(1);
+    const next = acquire();
+    expect(next.token).toBe(2);
+    expect(next.currentAttempt()).toBe(1);
+  });
+
+  it('sem prazo, nem o tempo nem o lease vencido devolvem a execução à fila', () => {
+    create('exec-1');
+    acquire().store.settleWait('exec-1', 3, 'a', forever);
+
+    clock.freeze(100 * 365 * 24 * 60 * 60 * 1_000);
+
+    expect(store.acquire(options)).toBeUndefined();
+  });
+
+  it.each<[string, (lease: Lease) => unknown]>([
+    ['gravar', (lease) => lease.store.appendEvent('exec-1', 4, { type: 'STEP_STARTED', stepKey: 'b' })],
+    ['suspender de novo', (lease) => lease.store.settleWait('exec-1', 4, 'b', forever)],
+    ['renovar', (lease) => lease.renew()],
+    ['registrar uma falha', (lease) => lease.retryIn(0, failure)],
+  ])('quem suspendeu não consegue %s, mesmo que ninguém tenha assumido', (_name, operation) => {
+    create('exec-1');
+    const lease = acquire();
+    lease.store.settleWait('exec-1', 3, 'a', forever);
+
+    expect(() => operation(lease)).toThrow(leaseLost('exec-1'));
+    lease.release();
+    expect(readHistory(store, 'exec-1')).toHaveLength(3);
+    expect(store.acquire(options)).toBeUndefined();
+  });
+
+  it('se a posição do histórico já foi ocupada, não suspende', () => {
+    create('exec-1');
+    const lease = acquire();
+
+    expect(() => lease.store.settleWait('exec-1', 2, 'a', forever)).toThrow(
+      expect.objectContaining({ name: 'HistoryConflictError' }),
+    );
+    lease.renew();
+  });
+});
+
 describe('alcance do lease', () => {
   it('não autoriza gravar em outra execução, mesmo com token igual', () => {
     create('exec-1');
@@ -249,7 +306,18 @@ describe('alcance do lease', () => {
     expect(() => lease.store.appendEvent('exec-2', 3, { type: 'STEP_STARTED', stepKey: 'a' })).toThrow(
       leaseLost('exec-2'),
     );
+    expect(() => lease.store.settleWait('exec-2', 3, 'a', { kind: 'signal', until: null })).toThrow(leaseLost('exec-2'));
     expect(readHistory(store, 'exec-2')).toEqual(['WORKFLOW_STARTED', 'ATTEMPT_STARTED']);
+  });
+
+  it('runExecution sem lease não suspende uma execução que está com um worker', async () => {
+    const pedido = workflow('pedido', ({ sleep }) => sleep('a', 1_000));
+    startExecution(store, pedido, undefined, { executionId: 'exec-1' });
+    const lease = acquire();
+    lease.store.appendEvent('exec-1', 3, { type: 'WAIT_STARTED', stepKey: 'a', payload: '{"kind":"sleep","until":9e9}' });
+
+    await expect(runExecution(store, pedido, 'exec-1')).rejects.toThrow(leaseLost('exec-1'));
+    lease.renew();
   });
 
   it('runExecution sem lease não grava em uma execução que está com um worker', async () => {

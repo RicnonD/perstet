@@ -5,10 +5,12 @@ import {
   HistoryConflictError,
   LeaseLostError,
   NotDeadLetteredError,
+  SignalTooLateError,
   StoreBusyError,
 } from '../core/errors.js';
 import type { Payload } from '../core/serialization.js';
 import type { ExecutionEvent, ExecutionStore } from '../core/store.js';
+import { resolveWait, type StoredSignal, type Wait } from '../core/wait.js';
 import type {
   AcquireOptions,
   AttemptFailed,
@@ -21,7 +23,7 @@ import { isBusy, type SqliteDatabase } from './database.js';
 import { migrate } from './schema.js';
 
 export interface SqliteStoreOptions {
-  /** Relógio usado em `created_at`, no lease e no backoff, em milissegundos. Padrão: `Date.now`. */
+  /** Relógio usado em `created_at`, no lease, no backoff e nas esperas, em milissegundos. Padrão: `Date.now`. */
   readonly now?: () => number;
 }
 
@@ -35,9 +37,13 @@ export interface EventRow {
   readonly payload: Payload;
 }
 
+/** `next_attempt_at` de quem espera um sinal sem prazo: nunca chega a hora, e o índice da fila deixa a linha de fora. */
+const NEVER = Number.MAX_SAFE_INTEGER;
+
 interface ExecutionRow {
   readonly id: string;
   readonly workflow_name: string;
+  readonly status: 'PENDING' | 'COMPLETED' | 'DEAD_LETTER';
   readonly attempts: number;
   readonly lease_token: number;
   readonly lease_expires_at: number | null;
@@ -77,7 +83,8 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     LIMIT 1
   `);
   const grantLease = db.prepare<[number, string], ExecutionRow>(`
-    UPDATE executions SET attempts = attempts + 1, lease_token = lease_token + 1, lease_expires_at = ?
+    UPDATE executions
+    SET attempts = attempts + 1, lease_token = lease_token + 1, lease_expires_at = ?, wait_key = NULL
     WHERE id = ? RETURNING *
   `);
   const extendLease = db.prepare(`
@@ -92,7 +99,15 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     'UPDATE executions SET next_attempt_at = ?, lease_expires_at = NULL WHERE id = ?',
   );
   // Com um worker, a tentativa em andamento vira a primeira do próximo passo. Sem worker, não há tentativa.
-  const restartAttempts = db.prepare('UPDATE executions SET attempts = (lease_expires_at IS NOT NULL) WHERE id = ?');
+  const restartAttempts = db.prepare(
+    'UPDATE executions SET attempts = (lease_expires_at IS NOT NULL), wait_key = NULL WHERE id = ?',
+  );
+  // Chegar a uma espera é progresso, e não uma tentativa gasta.
+  const suspend = db.prepare(
+    'UPDATE executions SET wait_key = ?, next_attempt_at = ?, lease_expires_at = NULL, attempts = 0 WHERE id = ?',
+  );
+  // Só quem está suspenso nesta chave. Uma execução em andamento encontra o sinal quando chegar à espera.
+  const wake = db.prepare('UPDATE executions SET wait_key = NULL, next_attempt_at = ? WHERE id = ? AND wait_key = ?');
   const markCompleted = db.prepare(
     "UPDATE executions SET status = 'COMPLETED', lease_expires_at = NULL WHERE id = ?",
   );
@@ -102,6 +117,20 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
   const leaveDeadLetter = db.prepare(`
     UPDATE executions SET status = 'PENDING', attempts = 0, next_attempt_at = ?
     WHERE id = ? AND status = 'DEAD_LETTER'
+  `);
+
+  const selectSignal = db.prepare<[string, string], StoredSignal>(
+    'SELECT payload FROM signals WHERE execution_id = ? AND signal_key = ?',
+  );
+  const insertSignal = db.prepare(
+    'INSERT INTO signals (execution_id, signal_key, payload, created_at) VALUES (?, ?, ?, ?)',
+  );
+  const selectWait = db.prepare<[string, string], { readonly payload: string; readonly completed: number }>(`
+    SELECT payload, EXISTS (
+      SELECT 1 FROM events WHERE execution_id = started.execution_id AND step_key = started.step_key
+        AND type = 'WAIT_COMPLETED'
+    ) AS completed
+    FROM events AS started WHERE execution_id = ? AND step_key = ? AND type = 'WAIT_STARTED'
   `);
 
   /** Roda `operation` em `BEGIN IMMEDIATE`: o que ela lê não muda até o commit. */
@@ -124,7 +153,7 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
       if (isUniqueViolation(error)) throw new HistoryConflictError(executionId, { cause: error });
       throw error;
     }
-    if (event.type === 'STEP_COMPLETED') restartAttempts.run(executionId);
+    if (event.type === 'STEP_COMPLETED' || event.type === 'WAIT_COMPLETED') restartAttempts.run(executionId);
     if (event.type === 'WORKFLOW_COMPLETED') markCompleted.run(executionId);
   }
 
@@ -147,7 +176,27 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     markDeadLetter.run(executionId);
   }
 
+  /** Conclui a espera ou suspende a execução. Quem chama já conferiu o lease, na mesma transação. */
+  function settle(executionId: string, seq: number, key: string, wait: Wait, attempted: boolean) {
+    const completion = resolveWait(wait, now(), selectSignal.get(executionId, key));
+    if (completion !== undefined) {
+      append(executionId, seq, { type: 'WAIT_COMPLETED', stepKey: key, payload: completion.payload });
+      return completion;
+    }
+    if (attempted) append(executionId, seq, { type: 'ATTEMPT_SUSPENDED' });
+    // Sem worker, não há tentativa para encerrar nem evento que denuncie um histórico que já andou.
+    else if (selectNextSeq.get(executionId) !== seq) throw new HistoryConflictError(executionId);
+    suspend.run(key, wait.until ?? NEVER, executionId);
+    return undefined;
+  }
+
+  function assertUnowned(executionId: string): void {
+    const owned = (selectExecution.get(executionId)?.lease_expires_at ?? null) !== null;
+    if (owned) throw new LeaseLostError(executionId);
+  }
+
   const history: ExecutionStore = {
+    now,
     createExecution({ id, workflowName, input }) {
       write(id, () => {
         const createdAt = now();
@@ -167,11 +216,38 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     },
     appendEvent(executionId, seq, event) {
       write(executionId, () => {
-        const owned = (selectExecution.get(executionId)?.lease_expires_at ?? null) !== null;
-        if (owned) throw new LeaseLostError(executionId);
+        assertUnowned(executionId);
         append(executionId, seq, event);
       });
     },
+    settleWait: (executionId, seq, key, wait) =>
+      write(executionId, () => {
+        assertUnowned(executionId);
+        return settle(executionId, seq, key, wait, false);
+      }),
+    recordSignal: (executionId, key, payload) =>
+      write(executionId, () => {
+        const execution = selectExecution.get(executionId);
+        if (execution === undefined) throw new ExecutionNotFoundError(executionId);
+        // Antes de tudo: quem repete um envio aceito não pode receber um erro, mesmo que a execução já tenha terminado.
+        if (selectSignal.get(executionId, key) !== undefined) return 'duplicate';
+        if (execution.status === 'COMPLETED') {
+          throw new SignalTooLateError(executionId, key, 'ela já terminou');
+        }
+
+        const sentAt = now();
+        const started = selectWait.get(executionId, key);
+        const wait = started === undefined ? undefined : (JSON.parse(started.payload) as Wait);
+        if (wait?.kind === 'signal') {
+          // Sem um sinal guardado, uma espera concluída só pode ter terminado pelo prazo.
+          if (started?.completed || (wait.until !== null && sentAt >= wait.until)) {
+            throw new SignalTooLateError(executionId, key, 'o prazo da espera acabou');
+          }
+          wake.run(sentAt, executionId, key);
+        }
+        insertSignal.run(executionId, key, payload, sentAt);
+        return 'accepted';
+      }),
   };
 
   function createLease(execution: ExecutionRow, leaseMs: number): Lease {
@@ -181,11 +257,15 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     const hold = (): void => {
       if (extendLease.run(now() + leaseMs, id, token).changes === 0) throw new LeaseLostError(id);
     };
-    const writeHolding = (operation: () => void): void =>
+    const writeHolding = <T>(operation: () => T): T =>
       write(id, () => {
         hold();
-        operation();
+        return operation();
       });
+    // Os tokens são por execução: o de outra pode ter o mesmo número.
+    const assertCovers = (executionId: string): void => {
+      if (executionId !== id) throw new LeaseLostError(executionId);
+    };
 
     return {
       executionId: id,
@@ -194,9 +274,12 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
       store: {
         ...history,
         appendEvent(executionId, seq, event) {
-          // Os tokens são por execução: o de outra pode ter o mesmo número.
-          if (executionId !== id) throw new LeaseLostError(executionId);
+          assertCovers(executionId);
           writeHolding(() => append(id, seq, event));
+        },
+        settleWait(executionId, seq, key, wait) {
+          assertCovers(executionId);
+          return writeHolding(() => settle(id, seq, key, wait, true));
         },
       },
       currentAttempt: () => currentAttempt(id),
@@ -260,7 +343,10 @@ export function toEvent({ type, step_key: stepKey, payload }: EventRow): Executi
     case 'STEP_STARTED':
       return { type, stepKey };
     case 'STEP_COMPLETED':
+    case 'WAIT_STARTED':
+    case 'WAIT_COMPLETED':
       return { type, stepKey, payload };
+    case 'ATTEMPT_SUSPENDED':
     case 'WORKFLOW_DEAD_LETTERED':
     case 'WORKFLOW_REQUEUED':
       return { type };

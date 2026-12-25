@@ -1,14 +1,20 @@
 import type { Payload } from './serialization.js';
+import type { SignalOutcome } from './signal.js';
+import type { Wait } from './wait.js';
 
 /** Eventos do histórico de uma execução, na ordem em que aconteceram. */
 export type ExecutionEvent =
   | { readonly type: 'WORKFLOW_STARTED'; readonly payload: Payload }
   | { readonly type: 'STEP_STARTED'; readonly stepKey: string }
   | { readonly type: 'STEP_COMPLETED'; readonly stepKey: string; readonly payload: Payload }
+  // O conteúdo é um `Wait`, com a hora de acordar já calculada.
+  | { readonly type: 'WAIT_STARTED'; readonly stepKey: string; readonly payload: Payload }
+  | { readonly type: 'WAIT_COMPLETED'; readonly stepKey: string; readonly payload: Payload }
   | { readonly type: 'WORKFLOW_COMPLETED'; readonly payload: Payload }
   // Gravados pela fila. O replay os ignora, mas eles ocupam posições no mesmo histórico.
   | { readonly type: 'ATTEMPT_STARTED'; readonly payload: Payload }
   | { readonly type: 'ATTEMPT_FAILED'; readonly payload: Payload }
+  | { readonly type: 'ATTEMPT_SUSPENDED' }
   | { readonly type: 'WORKFLOW_DEAD_LETTERED' }
   | { readonly type: 'WORKFLOW_REQUEUED' };
 
@@ -31,6 +37,12 @@ export interface ExecutionHistory {
  */
 export interface ExecutionStore {
   /**
+   * O relógio das esperas, em milissegundos. É o mesmo que decide quando uma execução volta à fila: com dois relógios,
+   * ela poderia acordar antes da hora calculada pelo núcleo.
+   */
+  now(): number;
+
+  /**
    * Cria a execução e grava `WORKFLOW_STARTED` com `seq = 1`, na mesma transação.
    *
    * @throws {ExecutionAlreadyExistsError} se o ID já foi usado.
@@ -44,9 +56,31 @@ export interface ExecutionStore {
    *
    * Se falhar, nada é gravado.
    *
-   * @throws {HistoryConflictError} se a posição já foi ocupada ou se o passo já foi concluído.
+   * @throws {HistoryConflictError} se a posição já foi ocupada ou se o passo ou a espera já foi concluído.
    * @throws {LeaseLostError} se a execução está com outro worker.
    * @throws {StoreBusyError} se outra conexão não liberou o banco a tempo.
    */
   appendEvent(executionId: string, seq: number, event: ExecutionEvent): void;
+
+  /**
+   * Conclui a espera `key`, gravando `WAIT_COMPLETED` na posição `seq`, ou suspende a execução até o prazo ou o sinal.
+   * Quem decide é `resolveWait`, com o relógio e o sinal guardado lidos na mesma transação que grava. Assim, um sinal
+   * não se perde entre a conferência e a suspensão.
+   *
+   * Devolve o conteúdo de `WAIT_COMPLETED`, ou `undefined` se a execução foi suspensa. Nesse caso, quem chamou já não
+   * pode gravar nela.
+   *
+   * Lança os mesmos erros que `appendEvent`.
+   */
+  settleWait(executionId: string, seq: number, key: string, wait: Wait): { readonly payload: Payload } | undefined;
+
+  /**
+   * Guarda um sinal e, se a execução está suspensa à espera dele, devolve-a à fila na mesma transação. O histórico só
+   * muda depois, quando a própria execução recebe o sinal.
+   *
+   * @throws {ExecutionNotFoundError} se a execução não existe.
+   * @throws {SignalTooLateError} se a execução já terminou ou se o prazo da espera acabou.
+   * @throws {StoreBusyError} se outra conexão não liberou o banco a tempo.
+   */
+  recordSignal(executionId: string, key: string, payload: Payload): SignalOutcome;
 }

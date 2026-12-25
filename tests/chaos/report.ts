@@ -12,6 +12,13 @@ export function missingCoverage({ kills, stats }: ChaosResult): string[] {
     'quedas de workers': kills,
     'passos repetidos': stats.repeatedSteps,
     'leases perdidos por workers vivos': stats.lostLeases,
+    'execuções suspensas': stats.suspensions,
+    'execuções acordadas por um sinal': stats.wokenBySignal,
+    'sinais adiantados': stats.earlySignals,
+    'prazos vencidos': stats.timeouts,
+    'sinais repetidos': stats.duplicateSignals,
+    'sinais recusados por atraso': stats.lateSignals,
+    'esperas interrompidas por uma queda': stats.interruptedWaits,
   };
   return Object.entries(required).flatMap(([name, count]) => (count > 0 ? [] : [`não houve ${name}`]));
 }
@@ -32,6 +39,13 @@ export function formatReport(result: ChaosResult, { seed, seconds }: Pick<ChaosO
     ['Workers vivos barrados por perder o lease', stats.lostLeases],
     ['Falhas provocadas nos passos', stats.recordedFailures],
     ['Efeitos atrasados de quem perdeu o lease', stats.staleEffects],
+    ['Execuções suspensas em uma espera', stats.suspensions],
+    ['Esperas interrompidas por queda ou travamento', stats.interruptedWaits],
+    ['Execuções acordadas por um sinal', stats.wokenBySignal],
+    ['Sinais que chegaram antes da espera', stats.earlySignals],
+    ['Esperas encerradas pelo prazo', stats.timeouts],
+    ['Sinais repetidos, descartados', stats.duplicateSignals],
+    ['Sinais recusados por atraso', stats.lateSignals],
     ['Avisos de banco ocupado', stats.busyWarnings],
     ['Tempo para esvaziar a fila no fim', `${drainSeconds.toFixed(1)} s`],
   ];

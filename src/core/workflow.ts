@@ -17,8 +17,37 @@ export interface StepContext {
  */
 export type StepFunction = <T>(key: string, fn: (context: StepContext) => T | Promise<T>) => Promise<T>;
 
+/**
+ * Espera `ms` milissegundos sem ocupar um worker. A hora de acordar é gravada uma vez e não recomeça depois de uma
+ * queda. É a hora do relógio do sistema: adiantá-lo encurta a espera.
+ *
+ * - `key` segue as mesmas regras da chave de um passo, e não pode repetir a de um passo.
+ * - **Durante a espera, a rodada termina sem passar por `catch` nem `finally`.** Depois dela, o workflow roda de novo
+ *   desde o início, com os passos já concluídos. Abra e feche cada recurso dentro do mesmo passo: um arquivo ou uma
+ *   conexão aberta fora dele não seria fechada.
+ */
+export type SleepFunction = (key: string, ms: number) => Promise<void>;
+
+/** O valor enviado por `sendSignal`, ou o aviso de que o prazo acabou sem ele. */
+export type SignalResult<T> = { readonly received: true; readonly value: T } | { readonly received: false };
+
+/**
+ * Espera o sinal `key`, enviado de fora por `sendSignal`, sem ocupar um worker. Um sinal que já chegou é entregue na
+ * hora. Com `timeoutMs`, a espera também acaba quando o prazo vence, e um sinal enviado depois disso é recusado.
+ *
+ * O valor vem de fora, e o motor não confere se ele é mesmo do tipo `T`.
+ *
+ * Valem as regras de {@link SleepFunction | sleep}, inclusive a de que `catch` e `finally` não rodam na suspensão.
+ */
+export type WaitForSignalFunction = <T = unknown>(
+  key: string,
+  options?: { readonly timeoutMs?: number },
+) => Promise<SignalResult<T>>;
+
 export interface WorkflowContext {
   readonly step: StepFunction;
+  readonly sleep: SleepFunction;
+  readonly waitForSignal: WaitForSignalFunction;
 }
 
 export type WorkflowFunction<Input, Output> = (context: WorkflowContext, input: Input) => Promise<Output>;
