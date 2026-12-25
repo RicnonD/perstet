@@ -1,0 +1,23 @@
+{
+  "name": "perstet",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Durable Execution Engine (DEE): workflows que sobrevivem a quedas de processo, em TypeScript + SQLite, 100% local.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}

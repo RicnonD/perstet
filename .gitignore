@@ -1,0 +1,7 @@
+node_modules/
+
+# Bancos SQLite locais e seus arquivos auxiliares do modo WAL
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
