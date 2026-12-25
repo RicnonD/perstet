@@ -10,8 +10,9 @@ processo e retomam de onde pararam, sem reexecutar passos já concluídos.
 
 ## Mapa do código
 
-- `src/core/`: regras de negócio, `workflow()`, `step()` e replay (Fase 2).
-- `src/store/`: abertura e configuração do SQLite; único lugar que conhece o driver.
+- `src/core/`: `workflow()`, `step()`, `startExecution()`, `runExecution()` e replay. Define a interface
+  `ExecutionStore`.
+- `src/store/`: abertura do SQLite, schema e implementação de `ExecutionStore`; único lugar que conhece o driver.
 - `src/worker/`: polling, lease, retry e dead-letter (Fase 3).
 - `docs/adr/`: decisões arquiteturais. Leia os ADRs antes de mexer em armazenamento, replay ou concorrência.
 

@@ -1,6 +1,6 @@
 # ADR 0002: Modelo de replay determinístico
 
-- **Status:** aceito (implementação na Fase 2)
+- **Status:** aceito, complementado pelo [ADR 0004](0004-step-execution-contract.md)
 - **Data:** 2026-12-25
 
 ## Contexto
@@ -50,8 +50,7 @@ transação. A proteção é a **idempotência**: o passo usa uma chave estável
 - **Checkpoints manuais do estado:** transfere a quem escreve o workflow a responsabilidade de salvar e
   restaurar corretamente.
 
-## Em aberto para a Fase 2
+## Questões resolvidas na Fase 2
 
-- Formato de serialização e tratamento de valores não serializáveis.
-- Como `fn` recebe a chave de idempotência.
-- Se passos paralelos serão permitidos e como a ordem seria validada nesse caso.
+O [ADR 0004](0004-step-execution-contract.md) define o formato de serialização, como `fn` recebe a chave de
+idempotência, por que passos paralelos não são permitidos e o que acontece quando um passo falha.
