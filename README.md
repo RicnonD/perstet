@@ -338,11 +338,12 @@ window that no engine can close on its own. That is why the external system has 
 
 What has not been proven yet:
 
-- **Nothing has been run on macOS.** The driver ships a binary for it, but the tests only run on Windows 11, where the project
-  is developed, and on Linux, in GitHub Actions.
-- **The long chaos test has only run on Windows.** On Linux, the tests in `npm test` run, and they also kill real processes.
+- **The long chaos test has not run on macOS.** It has run on Windows 11, where the project is developed, and on Linux. On
+  macOS, only the tests in `npm test` have run, on Apple silicon. They also kill real processes.
 - **Power loss is not tested.** The database uses `synchronous = FULL` to withstand it, but the chaos test only kills
   processes.
+- **On macOS, the protection against power loss is weaker.** SQLite only makes the drive empty its own cache there when
+  `fullfsync` is on. It is off by default, and Perstet does not turn it on.
 - **The chaos test shows what happened in one run.** It does not prove that there are no defects.
 
 What is part of the design:
@@ -442,8 +443,8 @@ npm run typecheck
 npm run test:chaos
 ```
 
-`npm test` includes tests that kill a process at 15 exact points, including the middle of a transaction. GitHub Actions runs
-the tests and the type check on Linux for every pull request.
+`npm test` includes tests that kill a process at 15 exact points, including the middle of a transaction. For every
+pull request, GitHub Actions runs the tests and the type check on Linux and macOS, and 60 s of the chaos test on Linux.
 
 ## License
 

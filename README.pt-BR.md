@@ -306,11 +306,12 @@ elimina sozinho. Por isso, o sistema externo precisa reconhecer a chave de idemp
 
 O que ainda não foi provado:
 
-- **Nada foi rodado no macOS.** O driver traz o binário, mas os testes só rodam no Windows 11, onde o projeto é
-  desenvolvido, e em Linux, no GitHub Actions.
-- **O teste de caos longo só rodou no Windows.** Em Linux rodam os de `npm test`, que também matam processos reais.
+- **O teste de caos longo não rodou no macOS.** Ele já rodou no Windows 11, onde o projeto é desenvolvido, e em Linux. No
+  macOS, só rodaram os testes de `npm test`, em Apple silicon. Eles também matam processos reais.
 - **Queda de energia não é testada.** O banco usa `synchronous = FULL` para resistir a ela, mas o teste de caos só mata
   processos.
+- **No macOS, a proteção contra queda de energia é menor.** Lá, o SQLite só faz o disco esvaziar o próprio cache com
+  `fullfsync` ligado. O padrão é desligado, e o Perstet não o liga.
 - **O teste de caos mostra o que aconteceu em uma rodada.** Ele não prova a ausência de defeitos.
 
 O que faz parte do desenho:
@@ -431,7 +432,7 @@ npm run test:chaos
 ```
 
 `npm test` inclui testes que matam um processo em 15 pontos exatos, inclusive no meio de uma transação.
-O GitHub Actions roda os testes e a checagem de tipos em Linux a cada Pull Request.
+A cada Pull Request, o GitHub Actions roda os testes e a checagem de tipos em Linux e macOS, e 60 s do teste de caos em Linux.
 
 ## Licença
 
