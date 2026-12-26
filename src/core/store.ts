@@ -29,6 +29,8 @@ export interface ExecutionHistory {
   readonly workflowName: string;
   /** A versão em que a execução nasceu. Nunca muda. */
   readonly workflowVersion: number;
+  /** Hora em que a limpeza apagou os eventos, ou `null`. Sem esta informação, `events` vazio pareceria uma execução nova. */
+  readonly purgedAt: number | null;
   /** O evento no índice `i` tem `seq = i + 1`. O primeiro é sempre `WORKFLOW_STARTED`. */
   readonly events: readonly ExecutionEvent[];
 }
@@ -52,6 +54,7 @@ export interface ExecutionStore {
    */
   createExecution(execution: NewExecution): void;
 
+  /** Tudo o que devolve é do mesmo instante, mesmo que outro processo esteja gravando ou limpando. */
   loadExecution(executionId: string): ExecutionHistory | undefined;
 
   /**
@@ -60,6 +63,7 @@ export interface ExecutionStore {
    * Se falhar, nada é gravado.
    *
    * @throws {HistoryConflictError} se a posição já foi ocupada ou se o passo ou a espera já foi concluído.
+   * @throws {HistoryPurgedError} se a execução terminou e o histórico dela foi apagado.
    * @throws {LeaseLostError} se a execução está com outro worker.
    * @throws {StoreBusyError} se outra conexão não liberou o banco a tempo.
    */

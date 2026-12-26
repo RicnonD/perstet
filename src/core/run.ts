@@ -5,6 +5,7 @@ import {
   DuplicateStepKeyError,
   ExecutionNotFoundError,
   ExecutionSuspendedError,
+  HistoryPurgedError,
   NonDeterminismError,
   type OperationKind,
   PermanentError,
@@ -62,6 +63,7 @@ export function startExecution<Input, Output>(
  * prazo ou do sinal, ou deixe um worker cuidar disso.
  * @throws {WorkflowMismatchError} se a execução é de outro workflow ou de outra versão, mesmo que já tenha terminado: o
  * resultado pode ter outro formato.
+ * @throws {HistoryPurgedError} se a execução terminou e o histórico dela já foi apagado por `purgeHistory`.
  */
 export async function runExecution<Input, Output>(
   store: ExecutionStore,
@@ -70,10 +72,11 @@ export async function runExecution<Input, Output>(
 ): Promise<Output> {
   const history = store.loadExecution(executionId);
   if (history === undefined) throw new ExecutionNotFoundError(executionId);
-  const { workflowName, workflowVersion } = history;
+  const { workflowName, workflowVersion, purgedAt } = history;
   if (workflowName !== workflow.name || workflowVersion !== workflow.version) {
     throw new WorkflowMismatchError(executionId, workflowName, workflow.name, workflowVersion, workflow.version);
   }
+  if (purgedAt !== null) throw new HistoryPurgedError(executionId, purgedAt);
 
   const last = history.events.at(-1);
   if (last?.type === 'WORKFLOW_COMPLETED') return deserialize(last.payload) as Output;

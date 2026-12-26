@@ -5,6 +5,7 @@ export {
   ExecutionNotFoundError,
   ExecutionSuspendedError,
   HistoryConflictError,
+  HistoryPurgedError,
   LeaseLostError,
   NonDeterminismError,
   NotDeadLetteredError,
@@ -14,6 +15,7 @@ export {
   StoreBusyError,
   WorkflowMismatchError,
 } from './core/errors.js';
+export { purgeHistory, type PurgeHistoryOptions, type PurgeHistoryResult } from './core/purge.js';
 export { runExecution, startExecution, type StartExecutionOptions } from './core/run.js';
 export { sendSignal, type SignalOutcome } from './core/signal.js';
 export {

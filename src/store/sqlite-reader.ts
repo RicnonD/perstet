@@ -6,7 +6,7 @@ import type { Wait } from '../core/wait.js';
 import type { AttemptFailed, Failure } from '../worker/queue.js';
 import type { SqliteDatabase } from './database.js';
 import { SCHEMA_VERSION } from './schema.js';
-import { type EventRow, toEvent } from './sqlite-store.js';
+import { type EventRow, IS_PURGEABLE, toEvent } from './sqlite-store.js';
 
 /** A espera em que uma execução está suspensa. */
 export interface CurrentWait extends Wait {
@@ -25,6 +25,8 @@ export interface ExecutionSummary {
   readonly leaseExpiresAt: number | null;
   /** `null` se ela não está suspensa em uma espera. */
   readonly wait: CurrentWait | null;
+  /** Hora em que o histórico foi apagado, ou `null`. */
+  readonly purgedAt: number | null;
 }
 
 export interface TimelineEntry {
@@ -61,6 +63,8 @@ export interface ExecutionReader {
   findExecution(executionId: string): ExecutionDetails | undefined;
   /** As execuções em `DEAD_LETTER`, começando pela que espera há mais tempo. */
   listDeadLetters(): DeadLetter[];
+  /** Quantas execuções `purgeHistory` limparia agora, entre as que terminaram antes de `finishedBefore`. */
+  countPurgeable(finishedBefore: number): number;
   close(): void;
 }
 
@@ -71,7 +75,7 @@ export class UnreadableDatabaseError extends Error {
 
 const SUMMARY_COLUMNS = `
   id, workflow AS workflowName, workflow_version AS workflowVersion, status, created_at AS createdAt,
-  next_attempt_at AS nextAttemptAt, lease_expires_at AS leaseExpiresAt, wait_key AS waitKey, (
+  next_attempt_at AS nextAttemptAt, lease_expires_at AS leaseExpiresAt, purged_at AS purgedAt, wait_key AS waitKey, (
     SELECT payload FROM events WHERE execution_id = executions.id AND step_key = wait_key AND type = 'WAIT_STARTED'
   ) AS waitPayload
 `;
@@ -159,6 +163,9 @@ function createReader(db: SqliteDatabase): ExecutionReader {
     )
     ORDER BY failed.created_at, executions.rowid
   `);
+  const countPurgeable = db
+    .prepare<[{ finishedBefore: number }], number>(`SELECT count(*) FROM executions WHERE ${IS_PURGEABLE}`)
+    .pluck();
 
   // Em uma transação, para que o estado e o histórico sejam do mesmo instante.
   const findExecution = db.transaction((executionId: string): ExecutionDetails | undefined => {
@@ -177,6 +184,7 @@ function createReader(db: SqliteDatabase): ExecutionReader {
       selectDeadLetters
         .all()
         .map(({ payload, ...execution }) => ({ ...execution, failure: (JSON.parse(payload) as AttemptFailed).error })),
+    countPurgeable: (finishedBefore) => countPurgeable.get({ finishedBefore }) ?? 0,
     close: () => {
       db.close();
     },

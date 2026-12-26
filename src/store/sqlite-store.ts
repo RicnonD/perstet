@@ -3,13 +3,15 @@ import {
   ExecutionAlreadyExistsError,
   ExecutionNotFoundError,
   HistoryConflictError,
+  HistoryPurgedError,
   LeaseLostError,
   NotDeadLetteredError,
   SignalTooLateError,
   StoreBusyError,
 } from '../core/errors.js';
+import type { HistoryPurger } from '../core/purge.js';
 import type { Payload } from '../core/serialization.js';
-import type { ExecutionEvent, ExecutionStore } from '../core/store.js';
+import type { ExecutionEvent, ExecutionHistory, ExecutionStore } from '../core/store.js';
 import { resolveWait, type StoredSignal, type Wait } from '../core/wait.js';
 import type {
   AcquireOptions,
@@ -28,7 +30,7 @@ export interface SqliteStoreOptions {
 }
 
 /** O histórico e a fila ficam no mesmo banco, porque cada gravação confere o lease na mesma transação. */
-export interface SqliteStore extends ExecutionStore, ExecutionQueue {}
+export interface SqliteStore extends ExecutionStore, ExecutionQueue, HistoryPurger {}
 
 export interface EventRow {
   readonly type: string;
@@ -40,6 +42,24 @@ export interface EventRow {
 /** `next_attempt_at` de quem espera um sinal sem prazo: nunca chega a hora, e o índice da fila deixa a linha de fora. */
 const NEVER = Number.MAX_SAFE_INTEGER;
 
+/**
+ * Seleciona as execuções que a limpeza alcança. O prazo conta do fim, e não da criação. Sem o evento que diz quando ela
+ * terminou, a comparação dá NULL, e a execução fica.
+ */
+export const IS_PURGEABLE = `
+  status = 'COMPLETED' AND purged_at IS NULL AND (
+    SELECT created_at FROM events WHERE execution_id = executions.id AND type = 'WORKFLOW_COMPLETED'
+    ORDER BY seq DESC LIMIT 1
+  ) < @finishedBefore
+`;
+
+// O tamanho do lote é o tempo em que ninguém mais grava. Os números medidos estão no ADR 0010.
+const PURGE_EXECUTIONS = 100;
+/** Fecha o lote antes se os históricos forem longos. Uma execução nunca é dividida, então a última pode passar disto. */
+const PURGE_ROWS = 1_000;
+/** Quantas execuções a procura examina por lote, sem travar a escrita. Limita quanto o event loop fica parado. */
+const PURGE_SCAN = 1_000;
+
 interface ExecutionRow {
   readonly id: string;
   readonly workflow: string;
@@ -48,6 +68,7 @@ interface ExecutionRow {
   readonly attempts: number;
   readonly lease_token: number;
   readonly lease_expires_at: number | null;
+  readonly purged_at: number | null;
 }
 
 /**
@@ -142,8 +163,26 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     FROM events AS started WHERE execution_id = ? AND step_key = ? AND type = 'WAIT_STARTED'
   `);
 
-  /** Roda `operation` em `BEGIN IMMEDIATE`: o que ela lê não muda até o commit. */
-  function write<T>(executionId: string, operation: () => T): T {
+  // As execuções nunca são apagadas, então o rowid não tem lacunas e serve de cursor.
+  const selectPurgeable = db.prepare<
+    [{ after: number; until: number; finishedBefore: number }],
+    { readonly rowid: number; readonly id: string }
+  >(`
+    SELECT rowid, id FROM executions WHERE rowid > @after AND rowid <= @until AND ${IS_PURGEABLE}
+    ORDER BY rowid LIMIT ${PURGE_EXECUTIONS}
+  `);
+  const selectLastRowid = db.prepare<[], number | null>('SELECT max(rowid) FROM executions').pluck();
+  const markPurged = db.prepare<[{ id: string; now: number; finishedBefore: number }]>(
+    `UPDATE executions SET purged_at = @now WHERE id = @id AND ${IS_PURGEABLE}`,
+  );
+  const deleteEvents = db.prepare('DELETE FROM events WHERE execution_id = ?');
+  const deleteSignals = db.prepare('DELETE FROM signals WHERE execution_id = ?');
+
+  /**
+   * Roda `operation` em `BEGIN IMMEDIATE`: o que ela lê não muda até o commit. Sem `executionId`, é a limpeza, que grava em
+   * várias execuções.
+   */
+  function write<T>(executionId: string | undefined, operation: () => T): T {
     try {
       return db.transaction(operation).immediate();
     } catch (error) {
@@ -199,10 +238,24 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
     return undefined;
   }
 
-  function assertUnowned(executionId: string): void {
-    const owned = (selectExecution.get(executionId)?.lease_expires_at ?? null) !== null;
-    if (owned) throw new LeaseLostError(executionId);
+  /** Quem grava sem lease não pode passar por cima de um worker nem recomeçar uma execução limpa. */
+  function assertWritable(executionId: string): void {
+    const { lease_expires_at: leaseExpiresAt = null, purged_at: purgedAt = null } = selectExecution.get(executionId) ?? {};
+    if (leaseExpiresAt !== null) throw new LeaseLostError(executionId);
+    if (purgedAt !== null) throw new HistoryPurgedError(executionId, purgedAt);
   }
+
+  // Em uma transação: uma limpeza entre as duas consultas faria uma execução concluída parecer nova.
+  const loadExecution = db.transaction((executionId: string): ExecutionHistory | undefined => {
+    const execution = selectExecution.get(executionId);
+    if (execution === undefined) return undefined;
+    return {
+      workflowName: execution.workflow,
+      workflowVersion: execution.workflow_version,
+      purgedAt: execution.purged_at,
+      events: selectEvents.all(executionId).map(toEvent),
+    };
+  });
 
   const history: ExecutionStore = {
     now,
@@ -218,24 +271,16 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
         append(id, 1, { type: 'WORKFLOW_STARTED', payload: input });
       });
     },
-    loadExecution(executionId) {
-      const execution = selectExecution.get(executionId);
-      if (execution === undefined) return undefined;
-      return {
-        workflowName: execution.workflow,
-        workflowVersion: execution.workflow_version,
-        events: selectEvents.all(executionId).map(toEvent),
-      };
-    },
+    loadExecution: (executionId) => loadExecution(executionId),
     appendEvent(executionId, seq, event) {
       write(executionId, () => {
-        assertUnowned(executionId);
+        assertWritable(executionId);
         append(executionId, seq, event);
       });
     },
     settleWait: (executionId, seq, key, wait) =>
       write(executionId, () => {
-        assertUnowned(executionId);
+        assertWritable(executionId);
         return settle(executionId, seq, key, wait, false);
       }),
     recordSignal: (executionId, key, payload) =>
@@ -344,6 +389,29 @@ export function createSqliteStore(db: SqliteDatabase, options: SqliteStoreOption
         if (leaveDeadLetter.run(now(), executionId).changes === 0) throw new NotDeadLetteredError(executionId);
         appendNext(executionId, { type: 'WORKFLOW_REQUEUED' });
       });
+    },
+    purgeBatch(finishedBefore, cursor = 0) {
+      const until = cursor + PURGE_SCAN;
+      // Fora da transação, para não travar a escrita. Por isso, `markPurged` confere tudo de novo.
+      const candidates = selectPurgeable.all({ after: cursor, until, finishedBefore });
+      // Até onde este lote vai. Se a procura parou no limite, pode haver mais no mesmo trecho.
+      let last = candidates[PURGE_EXECUTIONS - 1]?.rowid ?? until;
+      let purged = 0;
+      if (candidates.length > 0) {
+        write(undefined, () => {
+          const purgedAt = now();
+          let deletedRows = 0;
+          for (const { id, rowid } of candidates) {
+            if (markPurged.run({ id, now: purgedAt, finishedBefore }).changes === 0) continue;
+            purged++;
+            deletedRows += deleteEvents.run(id).changes + deleteSignals.run(id).changes;
+            if (deletedRows < PURGE_ROWS) continue;
+            last = rowid;
+            break;
+          }
+        });
+      }
+      return { purged, next: last < (selectLastRowid.get() ?? 0) ? last : undefined };
     },
   };
 }

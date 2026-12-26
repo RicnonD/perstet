@@ -55,10 +55,16 @@ export class StoreBusyError extends Error {
   override readonly name = 'StoreBusyError';
 
   constructor(
-    readonly executionId: string,
+    /** `undefined` na limpeza do histórico, que não é de uma execução só. */
+    readonly executionId: string | undefined,
     options?: ErrorOptions,
   ) {
-    super(`O banco está ocupado, e nada foi gravado na execução "${executionId}".`, options);
+    super(
+      executionId === undefined
+        ? 'O banco está ocupado, e a limpeza parou antes do fim. Rode de novo para apagar o que falta.'
+        : `O banco está ocupado, e nada foi gravado na execução "${executionId}".`,
+      options,
+    );
   }
 }
 
@@ -76,6 +82,24 @@ export class ExecutionNotFoundError extends Error {
 
   constructor(readonly executionId: string) {
     super(`Não existe execução com o ID "${executionId}".`);
+  }
+}
+
+/**
+ * A execução terminou, e uma limpeza apagou o histórico dela, com o resultado. Ela não roda de novo, e o ID continua
+ * ocupado.
+ */
+export class HistoryPurgedError extends Error {
+  override readonly name = 'HistoryPurgedError';
+
+  constructor(
+    readonly executionId: string,
+    /** Hora da limpeza, em milissegundos desde 1970. */
+    readonly purgedAt: number,
+  ) {
+    super(
+      `A execução "${executionId}" já terminou, e o histórico dela foi apagado em ${new Date(purgedAt).toISOString()}. O resultado não está mais no banco.`,
+    );
   }
 }
 

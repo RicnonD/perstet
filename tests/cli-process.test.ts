@@ -9,7 +9,7 @@ import { openDatabase, type SqliteDatabase } from '../src/store/database.js';
 import { createSqliteStore } from '../src/store/sqlite-store.js';
 import type { ChaosChildConfig } from './chaos/chaos-child.js';
 import { readEvidence, readJournal } from './chaos/evidence.js';
-import { createPedido } from './chaos/pedido.js';
+import { createPedido, type PedidoInput, STEPS } from './chaos/pedido.js';
 import { ChildProcesses } from './chaos/processes.js';
 import { verify } from './chaos/verify.js';
 import { type CompiledTests, compileTests } from './support/compile.js';
@@ -72,6 +72,63 @@ it('`npm run cli` começa pelo node, para que aspas e espaços cheguem intactos 
     scripts: Record<string, string>;
   };
   expect(scripts['cli']).toMatch(/^node .+ && node dist\/src\/cli\/main\.js$/);
+});
+
+it('purge com workers gravando não repete nem perde nenhum passo, e termina com todos os históricos apagados', async () => {
+  const path = join(directory, 'limpeza.db');
+  const { db, store } = openStore(path);
+  const ids: string[] = [];
+  const start = (id: string, esperas?: PedidoInput['esperas']) => {
+    ids.push(id);
+    startExecution(store, createPedido(() => {}), { id, valor: 5, ...(esperas && { esperas }) }, { executionId: id });
+  };
+  const journals = [1, 2, 3].map((worker) => join(directory, `limpeza-${worker}.ndjson`));
+  const workers = journals.map((journalPath, index) =>
+    children.start(compiled.pathOf('tests/chaos/chaos-child.ts'), {
+      databasePath: path,
+      journalPath,
+      seed: `limpeza/${index}`,
+      versions: [1],
+      leaseMs: 30_000,
+      maxPauseMs: 3,
+      stallRate: 0,
+      failureRate: 0,
+    } satisfies ChaosChildConfig),
+  );
+  const count = (where: string) => db.prepare(`SELECT count(*) FROM executions WHERE ${where}`).pluck().get() as number;
+  const purge = () => {
+    const result = perstet('purge', path, '0', '--confirm');
+    expect(result).toMatchObject({ status: 0, stderr: '' });
+    return Number(/O histórico de (\d+) execuç/.exec(result.stdout)?.[1] ?? 0);
+  };
+
+  // Só conta a limpeza que apagou algo e terminou com os workers ainda ocupados. Cada rodada cria mais trabalho que a
+  // anterior, para que isso aconteça em qualquer máquina. Metade dos pedidos ainda passa por duas esperas.
+  const purges: number[] = [];
+  for (let round = 1, disputed = 0; disputed < 5; round++) {
+    for (let order = 1; order <= 10 * round; order++) {
+      start(`p${round}-${order}`, order % 2 === 0 ? { separacaoMs: 50, prazoMs: 50 } : undefined);
+    }
+    const purged = purge();
+    purges.push(purged);
+    if (purged > 0 && count("status = 'PENDING'") > 0) disputed++;
+  }
+  while (count("status = 'COMPLETED'") < ids.length) await sleep(20);
+  await sleep(1);
+  purges.push(purge());
+
+  expect(workers.map((worker) => worker.process.exitCode)).toEqual([null, null, null]);
+  await children.killAll();
+  // Cada execução foi contada por uma limpeza só.
+  expect(purges.reduce((total, purged) => total + purged)).toBe(ids.length);
+  expect(count('purged_at IS NOT NULL')).toBe(ids.length);
+  const { corruption } = readEvidence(db, [], []);
+  expect({ corruption, events: db.prepare('SELECT count(*) FROM events').pluck().get() }).toEqual({ corruption: [], events: 0 });
+
+  const journal = journals.flatMap(readJournal);
+  expect(journal.filter((entry) => entry.type === 'warning' || entry.type === 'failed')).toEqual([]);
+  const effects = journal.flatMap((entry) => (entry.type === 'effect' ? [`${entry.executionId} ${entry.stepKey}`] : []));
+  expect(effects.sort()).toEqual(ids.flatMap((id) => STEPS[1].map((step) => `${id} ${step}`)).sort());
 });
 
 it('consultas e replay com workers gravando não falham nem atrapalham os workers', async () => {

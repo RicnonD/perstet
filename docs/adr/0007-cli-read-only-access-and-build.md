@@ -1,6 +1,7 @@
 # ADR 0007: CLI, leitura sem alterar o banco e build
 
-- **Status:** aceito, complementado pelos ADRs [0008](0008-durable-waits.md) e [0009](0009-workflow-versioning.md)
+- **Status:** aceito, complementado pelos ADRs [0008](0008-durable-waits.md), [0009](0009-workflow-versioning.md) e
+  [0010](0010-history-purge.md)
 - **Data:** 2026-12-25
 
 ## Contexto
@@ -70,8 +71,8 @@ a opção. `npm run cli` só roda o código desta pasta.
 - **Os índices não atendem a estas consultas.** `inspect` sem execução e `dlq` percorrem a tabela inteira e carregam o
   resultado na memória. Não há filtro nem paginação.
 - **Payloads e mensagens aparecem como foram gravados.** Quem tem acesso ao banco e à CLI vê os dados do workflow.
-- **No PowerShell, `--full` exige o `--` entre aspas:** `npm run cli '--' inspect ... --full`. Sem elas, o PowerShell descarta
-  o `--`, e o npm toma a opção para si. Pelo mesmo motivo existe o comando `help`, além de `--help`.
+- **No PowerShell, `--full` e `--confirm` exigem o `--` entre aspas:** `npm run cli '--' inspect ... --full`. Sem elas, o
+  PowerShell descarta o `--`, e o npm toma a opção para si. Pelo mesmo motivo existe o comando `help`, além de `--help`.
 - Cada chamada de `npm run cli` compila o projeto, o que leva cerca de um segundo.
 - Os tipos publicados em `dist/` citam os de `better-sqlite3`, que hoje é dependência só de desenvolvimento
   (`@types/better-sqlite3`). Publicar o pacote vai exigir rever isso.

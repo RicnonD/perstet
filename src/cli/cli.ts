@@ -5,11 +5,12 @@ import {
   SignalTooLateError,
   StoreBusyError,
 } from '../core/errors.js';
+import { purgeHistory } from '../core/purge.js';
 import { sendSignal } from '../core/signal.js';
 import { isSqliteError, openDatabase } from '../store/database.js';
 import { type ExecutionReader, openReader, UnreadableDatabaseError } from '../store/sqlite-reader.js';
 import { createSqliteStore } from '../store/sqlite-store.js';
-import { escapeControl, formatDeadLetters, formatDetails, formatExecutions } from './format.js';
+import { escapeControl, formatDeadLetters, formatDetails, formatExecutions, plural } from './format.js';
 
 export interface CliResult {
   /** 0: deu certo. 1: o pedido falhou. 2: o comando foi escrito errado. */
@@ -25,15 +26,20 @@ const USAGE = `Uso:
   npm run cli -- replay <banco> <execução>              Devolve à fila uma execução em DEAD_LETTER.
   npm run cli -- signal <banco> <execução> <chave> [json]
                                                         Envia um sinal, com ou sem valor, para uma execução.
+  npm run cli -- purge <banco> <dias> [--confirm]       Conta as execuções concluídas há mais de <dias> dias que ainda têm
+                                                        histórico. Com --confirm, apaga o histórico delas.
   npm run cli -- help                                   Mostra esta ajuda.
 
 --full mostra os textos longos inteiros e a pilha dos erros, que pode expor caminhos desta máquina.
-No PowerShell, use '--' entre aspas junto com --full, ou a opção não chega aqui.
+No PowerShell, use '--' entre aspas junto com --full ou --confirm, ou a opção não chega aqui.
+
+purge apaga a entrada, os passos, o resultado e os sinais, sem volta, e guarda o ID. Só alcança execuções COMPLETED. O
+arquivo do banco não encolhe: o espaço livre é reaproveitado.
 
 O valor de um sinal é um JSON, como true, 42, '"texto"' ou '{"ok":true}'. O Windows PowerShell 5.1 descarta as aspas
 de dentro. Nele, escreva '{\\"ok\\":true}'.
 
-inspect e dlq não alteram o banco e podem ser usados com os workers rodando.`;
+inspect, dlq e purge sem --confirm não alteram o banco. Todos os comandos podem ser usados com os workers rodando.`;
 
 /** O comando foi escrito errado. A mensagem sai junto com as instruções de uso. */
 class UsageError extends Error {}
@@ -41,16 +47,20 @@ class UsageError extends Error {}
 /** O comando estava certo, mas não teve o efeito pedido. */
 class RequestError extends Error {}
 
-const COMMANDS = ['inspect', 'dlq', 'replay', 'signal'];
+const COMMANDS = ['inspect', 'dlq', 'replay', 'signal', 'purge'];
+
+const DAY_MS = 24 * 60 * 60 * 1_000;
+/** 100 anos. Um número maior só pode ser um engano. */
+const MAX_DAYS = 36_500;
 
 /**
- * Roda um comando e devolve o que imprimir, sem tocar no processo.
+ * Roda um comando e devolve o que imprimir, sem tocar no processo. É assíncrona por causa das pausas de `purge`.
  *
  * Erros que o usuário pode causar viram mensagem. Os demais são propagados, porque indicam um defeito.
  */
-export function runCli(args: readonly string[], now: () => number = Date.now): CliResult {
+export async function runCli(args: readonly string[], now: () => number = Date.now): Promise<CliResult> {
   try {
-    return { exitCode: 0, stdout: `${runCommand(args, now)}\n`, stderr: '' };
+    return { exitCode: 0, stdout: `${await runCommand(args, now)}\n`, stderr: '' };
   } catch (error) {
     if (error instanceof UsageError) {
       return { exitCode: 2, stdout: '', stderr: `Erro: ${escapeControl(error.message)}\n\n${USAGE}\n` };
@@ -59,8 +69,9 @@ export function runCli(args: readonly string[], now: () => number = Date.now): C
   }
 }
 
-function runCommand(args: readonly string[], now: () => number): string {
-  const { help, full, positionals } = parse(args);
+async function runCommand(args: readonly string[], now: () => number): Promise<string> {
+  const { help, full, confirm, positionals } = parse(args);
+  // Em `purge`, o terceiro é o número de dias.
   const [command, path, executionId, signalKey, signalValue, ...extra] = positionals;
   // O comando existe porque, no PowerShell, `npm run cli -- --help` mostra a ajuda do npm.
   if (help || command === 'help') return USAGE;
@@ -79,8 +90,10 @@ function runCommand(args: readonly string[], now: () => number): string {
   if (full && (command !== 'inspect' || executionId === undefined)) {
     throw new UsageError('--full só vale para inspect com uma execução.');
   }
+  if (confirm && command !== 'purge') throw new UsageError('--confirm só vale para purge.');
 
   if (command === 'dlq') return withReader(path, (reader) => formatDeadLetters(reader.listDeadLetters()));
+  if (command === 'purge') return purge(path, parseDays(executionId), confirm, now);
   if (command === 'replay' || command === 'signal') {
     if (executionId === undefined) throw new UsageError('Informe a execução.');
     if (command === 'replay') return replay(path, executionId, now);
@@ -100,7 +113,11 @@ function parse(args: readonly string[]) {
     const { values, positionals } = parseArgs({
       args: [...args],
       allowPositionals: true,
-      options: { full: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h', default: false } },
+      options: {
+        full: { type: 'boolean', default: false },
+        confirm: { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
     });
     return { ...values, positionals };
   } catch (error) {
@@ -116,6 +133,14 @@ function parseSignalValue(text: string | undefined): unknown {
   } catch (error) {
     throw new UsageError(`O valor do sinal não é um JSON válido: ${text}`, { cause: error });
   }
+}
+
+/** Só dígitos: `Number` aceitaria um texto vazio como 0, o que apagaria tudo, e também `1e3` e `0x10`. */
+function parseDays(text: string | undefined): number {
+  if (text === undefined) throw new UsageError('Informe o número de dias.');
+  const days = /^[0-9]+$/.test(text) ? Number(text) : NaN;
+  if (days <= MAX_DAYS) return days;
+  throw new UsageError(`O número de dias precisa ser um inteiro de 0 a ${MAX_DAYS}: "${text}".`);
 }
 
 function withReader<T>(path: string, read: (reader: ExecutionReader) => T): T {
@@ -159,6 +184,36 @@ function signal(path: string, executionId: string, key: string, value: unknown, 
     return `O sinal "${name}" foi gravado, e a execução "${execution}" voltou à fila para recebê-lo.`;
   }
   return `O sinal "${name}" foi gravado. A execução "${execution}" ainda não esperava por ele e só o receberá se chegar a uma espera com essa chave.`;
+}
+
+async function purge(path: string, days: number, confirm: boolean, now: () => number): Promise<string> {
+  const olderThanMs = days * DAY_MS;
+  const age = days === 0 ? '' : ` há mais de ${plural(days, 'dia', 'dias')}`;
+  const nothing = `Não há histórico para apagar de execuções concluídas${age}.`;
+
+  // Pelo mesmo motivo que em `replay`. Sem --confirm, fica só nisto.
+  const found = withReader(path, (reader) => reader.countPurgeable(now() - olderThanMs));
+  if (found === 0) return nothing;
+  if (!confirm) {
+    return `Sairia do banco o histórico de ${plural(found, 'execução concluída', 'execuções concluídas')}${age}. Nada foi apagado.
+
+A entrada, os passos, o resultado e os sinais somem, e não há como desfazer. O ID continua ocupado.
+Para guardar uma cópia, pare os workers e copie o arquivo do banco antes.
+
+Para apagar, repita o comando com --confirm no fim. No PowerShell, escreva '--' entre aspas logo depois de
+npm run cli, ou a opção não chega aqui, e esta prévia aparece de novo.`;
+  }
+
+  const db = openDatabase(path);
+  try {
+    const { purged } = await purgeHistory(createSqliteStore(db, { now }), { olderThanMs });
+    // Outra limpeza pode ter chegado antes.
+    if (purged === 0) return nothing;
+    return `O histórico de ${plural(purged, 'execução', 'execuções')} foi apagado. Os IDs continuam ocupados.
+O arquivo do banco não encolhe: as próximas gravações reaproveitam o espaço livre.`;
+  } finally {
+    db.close();
+  }
 }
 
 function describeError(error: unknown): string {

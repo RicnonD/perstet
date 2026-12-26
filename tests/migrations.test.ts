@@ -2,12 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { purgeHistory } from '../src/core/purge.js';
 import { runExecution, startExecution } from '../src/core/run.js';
 import { sendSignal } from '../src/core/signal.js';
+import type { ExecutionStore } from '../src/core/store.js';
 import { workflow } from '../src/core/workflow.js';
 import { openDatabase, type SqliteDatabase } from '../src/store/database.js';
 import { SCHEMA_VERSION } from '../src/store/schema.js';
-import { createSqliteStore } from '../src/store/sqlite-store.js';
+import { createSqliteStore, type EventRow, toEvent } from '../src/store/sqlite-store.js';
 import { createWorker } from '../src/worker/worker.js';
 import { ManualClock } from './support/clock.js';
 import { readHistory } from './support/history.js';
@@ -68,6 +70,16 @@ const SCHEMA_V3 = `
   CREATE TRIGGER signals_reject_delete BEFORE DELETE ON signals
     BEGIN SELECT RAISE(ABORT, 'signals é append-only'); END;
   PRAGMA user_version = 3;
+`;
+
+/** O que a versão 4 acrescentou. Também é uma cópia. */
+const SCHEMA_V4 = `
+  ${SCHEMA_V3}
+  ALTER TABLE executions RENAME COLUMN workflow_name TO workflow;
+  ALTER TABLE executions ADD COLUMN workflow_version INTEGER NOT NULL DEFAULT 1 CHECK (workflow_version >= 1);
+  DROP INDEX executions_pending;
+  CREATE INDEX executions_ready ON executions (workflow, workflow_version, next_attempt_at) WHERE status = 'PENDING';
+  PRAGMA user_version = 4;
 `;
 
 let db: SqliteDatabase;
@@ -359,7 +371,7 @@ describe('banco da versão 3', () => {
 
     expect(read('workflow')).toEqual(before);
     expect(db.prepare('SELECT DISTINCT workflow_version FROM executions').pluck().all()).toEqual([1]);
-    expect(db.pragma('user_version', { simple: true })).toBe(4);
+    expect(db.pragma('user_version', { simple: true })).toBe(SCHEMA_VERSION);
   });
 
   it('cada execução continua de onde parou, na hora certa e sem mudar o código do workflow', async () => {
@@ -476,6 +488,299 @@ describe('worker da versão 3 com o banco aberto durante a migração', () => {
     insertEvent.run('em-andamento', 3, 'WORKFLOW_COMPLETED', null, '"ok"', 0);
     markCompleted.run('em-andamento');
     expect(store.loadExecution('em-andamento')?.events.at(-1)).toEqual({ type: 'WORKFLOW_COMPLETED', payload: '"ok"' });
+  });
+});
+
+describe('banco da versão 4', () => {
+  const T0 = 1_000_000;
+  const LEASE_END = T0 + 30_000;
+  const NEVER = Number.MAX_SAFE_INTEGER;
+  const DAY = 24 * 60 * 60 * 1000;
+
+  let clock: ManualClock;
+
+  beforeEach(() => {
+    clock = new ManualClock();
+    expect(clock.now()).toBe(T0);
+    db.exec(SCHEMA_V4);
+
+    const insertExecution = db.prepare(`
+      INSERT INTO executions
+        (id, workflow, workflow_version, created_at, status, attempts, next_attempt_at, lease_token, lease_expires_at, wait_key)
+      VALUES (?, 'pedido', ?, ${T0 - DAY}, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertEvent = db.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)');
+    type OldEvent = readonly [type: string, stepKey?: string | undefined, payload?: string];
+    const insert = (id: string, state: readonly unknown[], events: readonly OldEvent[]) => {
+      insertExecution.run(id, ...state);
+      for (const [index, [type, stepKey, payload]] of [['WORKFLOW_STARTED'] as OldEvent, ...events].entries()) {
+        insertEvent.run(id, index + 1, type, stepKey ?? null, payload ?? null, T0);
+      }
+    };
+    const attempt: OldEvent = ['ATTEMPT_STARTED', undefined, '{"attempt":1,"leaseToken":1}'];
+    const waiting: OldEvent = ['WAIT_STARTED', 'aprovacao', '{"kind":"signal","until":null}'];
+    const answered: OldEvent = ['WAIT_COMPLETED', 'aprovacao', '{"received":true,"value":7}'];
+
+    insert('na-fila', [1, 'PENDING', 0, T0, 0, null, null], []);
+    insert('em-andamento', [1, 'PENDING', 1, T0, 1, LEASE_END, null], [attempt, waiting, answered, ['STEP_STARTED', 'a']]);
+    insert('a-espera', [1, 'PENDING', 0, NEVER, 1, null, 'aprovacao'], [attempt, waiting, ['ATTEMPT_SUSPENDED']]);
+    insert(
+      'dead-letter',
+      [1, 'DEAD_LETTER', 1, T0, 1, null, null],
+      [
+        attempt,
+        ['ATTEMPT_FAILED', undefined, '{"attempt":1,"error":{"name":"Error","message":"da versão 4"},"retryAt":null}'],
+        ['WORKFLOW_DEAD_LETTERED'],
+      ],
+    );
+    for (const [id, version] of [['concluida', 1], ['concluida-v2', 2]] as const) {
+      insert(
+        id,
+        [version, 'COMPLETED', 1, T0, 1, null, null],
+        [attempt, waiting, answered, ['STEP_STARTED', 'a'], ['STEP_COMPLETED', 'a', '1'], ['WORKFLOW_COMPLETED', undefined, '8']],
+      );
+    }
+    db.exec(`
+      INSERT INTO signals VALUES
+        ('em-andamento', 'aprovacao', '7', ${T0}), ('concluida', 'aprovacao', '7', ${T0}), ('dead-letter', 'extra', NULL, ${T0})
+    `);
+  });
+
+  const pedido = workflow('pedido', async ({ step, waitForSignal }) => {
+    const answer = await waitForSignal<number>('aprovacao');
+    return (answer.received ? answer.value : 0) + (await step('a', () => 1));
+  });
+
+  it('nada muda nas execuções, no histórico nem nos sinais, e nenhuma nasce limpa', () => {
+    const read = () => [
+      db
+        .prepare(`
+          SELECT id, workflow, workflow_version, created_at, status, attempts, next_attempt_at, lease_token,
+            lease_expires_at, wait_key
+          FROM executions ORDER BY rowid
+        `)
+        .all(),
+      db.prepare('SELECT * FROM events ORDER BY execution_id, seq').all(),
+      db.prepare('SELECT * FROM signals ORDER BY rowid').all(),
+    ];
+    const before = read();
+
+    createSqliteStore(db);
+
+    expect(read()).toEqual(before);
+    expect(db.prepare('SELECT DISTINCT purged_at FROM executions').pluck().all()).toEqual([null]);
+    expect(db.pragma('user_version', { simple: true })).toBe(5);
+  });
+
+  it('cada execução continua de onde parou', async () => {
+    const store = createSqliteStore(db, { now: clock.now });
+    const worker = createWorker(store, [pedido], { sleep: clock.sleep });
+    store.requeue('dead-letter');
+    for (const id of ['na-fila', 'a-espera', 'dead-letter']) sendSignal(store, id, 'aprovacao', 7);
+    clock.freeze(LEASE_END - T0);
+
+    while ((await worker.runOnce()) !== 'idle');
+
+    for (const id of ['na-fila', 'em-andamento', 'a-espera', 'dead-letter', 'concluida']) {
+      await expect(runExecution(store, pedido, id)).resolves.toBe(8);
+    }
+  });
+
+  it('a limpeza alcança as que já estavam concluídas, e só elas', async () => {
+    const store = createSqliteStore(db, { now: clock.now });
+    clock.freeze(DAY + 1);
+
+    await expect(purgeHistory(store, { olderThanMs: DAY })).resolves.toEqual({ purged: 2 });
+
+    expect(db.prepare('SELECT id FROM executions WHERE purged_at IS NOT NULL').pluck().all()).toEqual([
+      'concluida',
+      'concluida-v2',
+    ]);
+    expect(db.prepare('SELECT DISTINCT execution_id FROM events ORDER BY 1').pluck().all()).toEqual([
+      'a-espera',
+      'dead-letter',
+      'em-andamento',
+      'na-fila',
+    ]);
+    expect(db.prepare('SELECT execution_id FROM signals ORDER BY 1').pluck().all()).toEqual(['dead-letter', 'em-andamento']);
+  });
+});
+
+describe('processo da versão 4 com o banco aberto durante a limpeza', () => {
+  let directory: string;
+  let old: SqliteDatabase;
+  let current: SqliteDatabase;
+  /** Cópia do que a versão 4 usa para rodar uma execução sem worker, com os comandos preparados antes da migração. */
+  let oldStore: ExecutionStore;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'dee-migrations-'));
+    old = openDatabase(join(directory, 'test.db'));
+    old.exec(SCHEMA_V4);
+    old.exec(`
+      INSERT INTO executions (id, workflow, created_at, status) VALUES ('exec-1', 'pedido', 0, 'COMPLETED');
+      INSERT INTO events VALUES
+        ('exec-1', 1, 'WORKFLOW_STARTED', NULL, NULL, 0),
+        ('exec-1', 2, 'STEP_STARTED', 'cobrar', NULL, 0),
+        ('exec-1', 3, 'STEP_COMPLETED', 'cobrar', '"recibo"', 0),
+        ('exec-1', 4, 'WORKFLOW_COMPLETED', NULL, '"recibo"', 0);
+      INSERT INTO signals VALUES ('exec-1', 'aprovacao', 'true', 0);
+    `);
+    const selectExecution = old.prepare<[string], Record<string, unknown>>('SELECT * FROM executions WHERE id = ?');
+    const selectEvents = old.prepare<[string], EventRow>(
+      'SELECT type, step_key, payload FROM events WHERE execution_id = ? ORDER BY seq',
+    );
+    const insertEvent = old.prepare(
+      'INSERT INTO events (execution_id, seq, type, step_key, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    oldStore = {
+      now: () => 1,
+      loadExecution(id) {
+        const execution = selectExecution.get(id);
+        if (execution === undefined) return undefined;
+        return {
+          workflowName: String(execution['workflow']),
+          workflowVersion: Number(execution['workflow_version']),
+          // A versão 4 não conhece esta coluna, então não tem como avisar o núcleo.
+          purgedAt: null,
+          events: selectEvents.all(id).map(toEvent),
+        };
+      },
+      appendEvent(id, seq, event) {
+        const stepKey = 'stepKey' in event ? event.stepKey : null;
+        const payload = 'payload' in event ? event.payload : null;
+        old.transaction(() => insertEvent.run(id, seq, event.type, stepKey, payload, 1)).immediate();
+      },
+    } as ExecutionStore;
+    current = openDatabase(join(directory, 'test.db'));
+  });
+
+  afterEach(() => {
+    old.close();
+    current.close();
+    rmSync(directory, { recursive: true });
+  });
+
+  it('não recomeça uma execução limpa: o banco recusa o STEP_STARTED antes de o passo rodar', async () => {
+    const charge = vi.fn(() => 'recibo');
+    const pedido = workflow('pedido', ({ step }) => step('cobrar', charge));
+    await expect(runExecution(oldStore, pedido, 'exec-1')).resolves.toBe('recibo');
+
+    await purgeHistory(createSqliteStore(current, { now: () => 1 }), { olderThanMs: 0 });
+
+    // Para a versão 4, é um histórico vazio de uma execução que ela não sabe que foi limpa.
+    expect(oldStore.loadExecution('exec-1')?.events).toEqual([]);
+    await expect(runExecution(oldStore, pedido, 'exec-1')).rejects.toThrow(/histórico desta execução foi apagado/);
+    expect(charge).not.toHaveBeenCalled();
+    expect(current.prepare('SELECT count(*) FROM events').pluck().get()).toBe(0);
+  });
+
+  it('também não grava uma espera nem a conclusão de um workflow sem passos', async () => {
+    await purgeHistory(createSqliteStore(current, { now: () => 1 }), { olderThanMs: 0 });
+
+    const waits = workflow('pedido', ({ sleep }) => sleep('pausa', 1_000));
+    const empty = workflow('pedido', async () => 'outro resultado');
+
+    await expect(runExecution(oldStore, waits, 'exec-1')).rejects.toThrow(/histórico desta execução foi apagado/);
+    await expect(runExecution(oldStore, empty, 'exec-1')).rejects.toThrow(/histórico desta execução foi apagado/);
+    expect(current.prepare('SELECT count(*) FROM events').pluck().get()).toBe(0);
+  });
+
+  it('não consegue criar outra execução com o mesmo ID', async () => {
+    const insertExecution = old.prepare(
+      'INSERT INTO executions (id, workflow, workflow_version, created_at, next_attempt_at) VALUES (?, ?, ?, ?, ?)',
+    );
+
+    await purgeHistory(createSqliteStore(current, { now: () => 1 }), { olderThanMs: 0 });
+
+    expect(() => insertExecution.run('exec-1', 'pedido', 1, 1, 1)).toThrow(/UNIQUE/);
+  });
+});
+
+describe('proteções que a versão 5 acrescentou', () => {
+  const EVENT = "INSERT INTO events (execution_id, seq, type, created_at) VALUES ('limpa', 1, 'STEP_STARTED', 0)";
+  const SIGNAL = "INSERT INTO signals (execution_id, signal_key, created_at) VALUES ('limpa', 'a', 0)";
+  const count = (table: string, id: string) =>
+    db.prepare(`SELECT count(*) FROM ${table} WHERE ${table === 'executions' ? 'id' : 'execution_id'} = ?`).pluck().get(id);
+  const purgedAt = (id: string) => db.prepare('SELECT purged_at FROM executions WHERE id = ?').pluck().get(id);
+
+  beforeEach(async () => {
+    const store = createSqliteStore(db, { now: () => 1_000 });
+    const pedido = workflow('pedido', ({ step }) => step('a', () => 1));
+    for (const id of ['limpa', 'concluida', 'pendente', 'morta']) {
+      startExecution(store, pedido, undefined, { executionId: id });
+      sendSignal(store, id, 'aprovacao', true);
+    }
+    await runExecution(store, pedido, 'limpa');
+    db.exec(`
+      UPDATE executions SET purged_at = 2000 WHERE id = 'limpa';
+      DELETE FROM events WHERE execution_id = 'limpa';
+      DELETE FROM signals WHERE execution_id = 'limpa';
+      UPDATE executions SET status = 'DEAD_LETTER' WHERE id = 'morta';
+    `);
+    await runExecution(store, pedido, 'concluida');
+  });
+
+  it.each(['pendente', 'morta'])('o banco recusa marcar como limpa uma execução %s', (id) => {
+    expect(() => db.prepare('UPDATE executions SET purged_at = 1 WHERE id = ?').run(id)).toThrow(/CHECK/);
+    expect(purgedAt(id)).toBeNull();
+  });
+
+  it.each(['PENDING', 'DEAD_LETTER'])('o banco recusa levar uma execução limpa para %s', (status) => {
+    expect(() => db.prepare("UPDATE executions SET status = ? WHERE id = 'limpa'").run(status)).toThrow(/CHECK/);
+  });
+
+  it.each(['concluida', 'pendente', 'morta'])('o banco recusa apagar o histórico e os sinais de uma execução %s', (id) => {
+    for (const table of ['events', 'signals']) {
+      const before = count(table, id);
+      expect(before).toBeGreaterThan(0);
+
+      expect(() => db.prepare(`DELETE FROM ${table} WHERE execution_id = ?`).run(id)).toThrow(/append-only/);
+      expect(count(table, id)).toBe(before);
+    }
+  });
+
+  it('o banco recusa apagar eventos e sinais sem execução, o que só existe se alguém desligar a chave estrangeira', () => {
+    db.pragma('foreign_keys = OFF');
+    db.exec(EVENT.replace('limpa', 'orfa'));
+    db.exec(SIGNAL.replace('limpa', 'orfa'));
+
+    expect(() => db.exec("DELETE FROM events WHERE execution_id = 'orfa'")).toThrow(/append-only/);
+    expect(() => db.exec("DELETE FROM signals WHERE execution_id = 'orfa'")).toThrow(/append-only/);
+  });
+
+  it.each([
+    ['um evento', EVENT],
+    ['um evento com INSERT OR REPLACE', EVENT.replace('INSERT', 'INSERT OR REPLACE')],
+    ['um evento com INSERT OR IGNORE', EVENT.replace('INSERT', 'INSERT OR IGNORE')],
+    ['um sinal', SIGNAL],
+    ['um sinal com INSERT OR REPLACE', SIGNAL.replace('INSERT', 'INSERT OR REPLACE')],
+  ])('o banco recusa gravar %s em uma execução limpa', (_name, sql) => {
+    expect(() => db.exec(sql)).toThrow(/histórico desta execução foi apagado/);
+    expect([count('events', 'limpa'), count('signals', 'limpa')]).toEqual([0, 0]);
+  });
+
+  it.each([
+    ['desfazer', 'NULL'],
+    ['trocar', '3000'],
+  ])('o banco recusa %s a marca de limpeza', (_name, value) => {
+    expect(() => db.exec(`UPDATE executions SET purged_at = ${value} WHERE id = 'limpa'`)).toThrow(/não pode ser desfeita/);
+    expect(purgedAt('limpa')).toBe(2_000);
+  });
+
+  // Antes da limpeza, a chave estrangeira também impede. Aqui interessa a execução que já não tem histórico.
+  it.each([
+    ['apagar', "DELETE FROM executions WHERE id = 'limpa'"],
+    [
+      'substituir',
+      "INSERT OR REPLACE INTO executions (id, workflow, workflow_version, created_at) VALUES ('limpa', 'pedido', 1, 0)",
+    ],
+    ['trocar o ID de', "UPDATE executions SET id = 'outra' WHERE id = 'limpa'"],
+    ['trocar com OR REPLACE o ID de', "UPDATE OR REPLACE executions SET id = 'limpa' WHERE id = 'concluida'"],
+  ])('o banco recusa %s uma execução limpa, o que deixaria o ID livre', (_name, sql) => {
+    expect(() => db.exec(sql)).toThrow(/guarda o ID/);
+    expect(count('executions', 'limpa')).toBe(1);
+    expect(purgedAt('limpa')).toBe(2_000);
   });
 });
 
