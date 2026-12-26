@@ -2,7 +2,7 @@
   "name": "perstet",
   "version": "0.0.0",
   "private": true,
-  "description": "Durable Execution Engine (DEE): workflows que sobrevivem a quedas de processo, em TypeScript + SQLite, 100% local.",
+  "description": "Durable execution for TypeScript on SQLite: workflows survive process crashes and resume where they stopped, 100% local.",
   "license": "MIT",
   "type": "module",
   "exports": {

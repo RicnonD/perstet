@@ -2,9 +2,23 @@
 
 Quantas execuções por segundo o motor aguenta, quanto ele acrescenta a cada passo e o que limita os dois.
 
-> **De onde vêm os números.** São de uma rodada com o disco estável. Em outra rodada estável do mesmo dia, 1 worker com passos
-> vazios fez 586 passos/s, com p50 de 1,12 ms. Em uma terceira, com outro programa usando o disco, fez 458 passos/s, com p50
-> de 1,22 ms, e o próprio relatório avisou que o disco estava instável. Leia os valores como ordem de grandeza.
+> **De onde vêm os números.** São de uma única rodada, de 25/12/2026, em uma única máquina. Foi a rodada estável do código
+> atual, já com o versionamento. Nas outras duas estáveis, o código era anterior a ele. Estas são as sete rodadas feitas
+> depois que a medição ficou pronta, com 1 worker e passos vazios:
+>
+> | Disco, segundo o próprio relatório | Passos/s | Passo p50 (ms) |
+> | --- | --- | --- |
+> | Estável, código atual: a rodada desta página | 576 | 1,12 |
+> | Estável, código anterior | 586 | 1,12 |
+> | Estável, código anterior | 653 | 1,01 |
+> | Instável | 458 | 1,22 |
+> | Instável | 141 | 1,56 |
+> | Instável | 394 | 1,30 |
+> | Instável | 381 | 1,29 |
+>
+> Nas duas últimas instáveis, o disco foi observado, e outros programas do computador gravavam nele. Nas outras duas, a causa
+> não foi verificada. Uma só rodada estável não mostra se o versionamento mudou o desempenho. Leia os valores como ordem de
+> grandeza.
 
 ## Como rodar
 
@@ -20,13 +34,16 @@ O comando termina com código 1, sem mostrar números, se o trabalho medido não
 ## Em resumo
 
 - **O disco é o limite, e não o processador.** Cada gravação só retorna depois de chegar ao disco (`synchronous = FULL`,
-  [ADR 0001](adr/0001-sqlite-append-only-event-log.md)). Um passo faz duas, e elas são quase todo o custo dele.
+  [ADR 0001](adr/0001-sqlite-append-only-event-log.md)). Um passo faz duas, e elas são 84% do custo mediano de um passo
+  vazio, com 1 worker.
 - **Com passos vazios, mais workers não ajudam.** Um worker já ocupa sozinho a única gravação que o SQLite aceita por vez.
 - **Com passos que esperam, ajudam muito.** Enquanto um worker aguarda a rede, o banco está livre para os outros. É o uso
-  comum, e o ganho continua até a soma dos workers chegar ao limite do disco.
-- **O tamanho do banco pesa pouco.** Com 30 mil execuções concluídas ou na fila, a vazão dos workers não mudou além do ruído.
-  Criar
-  execuções ficou de 10% a 20% mais lento com o histórico grande.
+  comum: aqui, 8 workers fizeram 7 vezes o trabalho de um. O ganho deve continuar até a soma dos workers chegar ao limite do
+  disco, o que não foi medido.
+- **O tamanho do banco não mudou a vazão dos workers além do ruído,** com 30 mil execuções concluídas ou na fila. O ruído foi
+  alto, de até 37% da mediana, então uma diferença menor pode ter passado despercebida.
+- **Criar execuções ficou mais lento com o histórico grande:** 27% na mediana desta rodada, com as faixas sobrepostas, e 14% em
+  outra rodada estável, com o código anterior e sem sobreposição.
 - **Com workers disputando o disco, a espera é desigual.** Um worker pode fazer a maior parte do trabalho enquanto outro
   aguarda por centenas de milissegundos.
 
@@ -42,45 +59,45 @@ Cada célula traz a mediana das repetições e, entre parênteses, o menor e o m
 
 | Workers | Execuções/s | Passos/s | Passo p50 (ms) | Passo p99 (ms) | Maior passo (ms) | Parte do worker mais ocupado |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 218 (185 a 219) | 653 (556 a 656) | 1,01 (0,998 a 1,11) | 2,39 (1,68 a 4,94) | 5,41 (4,22 a 28,2) | 100% (100% a 100%) |
-| 2 | 214 (205 a 219) | 639 (614 a 655) | 1,03 (0,998 a 1,09) | 2,27 (1,77 a 5,55) | 4,77 (4,63 a 538) | 100% (81% a 100%) |
-| 4 | 205 (201 a 220) | 616 (604 a 663) | 1,06 (0,995 a 1,08) | 23,5 (1,73 a 108) | 185 (4,41 a 640) | 76% (37% a 100%) |
-| 8 | 205 (179 a 216) | 614 (533 a 651) | 1,07 (0,994 a 1,16) | 135 (109 a 185) | 539 (439 a 763) | 34% (31% a 64%) |
+| 1 | 193 (166 a 201) | 576 (498 a 604) | 1,12 (1,09 a 1,24) | 3,57 (2,05 a 5,97) | 7,13 (5,39 a 26,5) | 100% (100% a 100%) |
+| 2 | 200 (161 a 205) | 603 (484 a 615) | 1,09 (1,08 a 1,30) | 6,05 (2,60 a 8,14) | 337 (22,8 a 639) | 89% (86% a 97%) |
+| 4 | 193 (178 a 223) | 588 (541 a 666) | 1,12 (0,957 a 1,18) | 38,4 (1,76 a 111) | 841 (4,16 a 948) | 53% (43% a 84%) |
+| 8 | 198 (179 a 220) | 595 (530 a 656) | 1,07 (0,980 a 1,18) | 111 (2,88 a 186) | 741 (338 a 840) | 44% (34% a 63%) |
 
 ### Passos que esperam 20 ms: mais perto do uso comum
 
 | Workers | Execuções/s | Passos/s | Passo p50 (ms) | Passo p99 (ms) | Maior passo (ms) | Parte do worker mais ocupado |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 15,0 (13,8 a 15,0) | 43,8 (42,5 a 45,0) | 1,42 (1,40 a 1,60) | 3,40 (1,71 a 26,8) | 3,40 (1,71 a 26,8) | 100% (100% a 100%) |
-| 8 | 108 (103 a 109) | 320 (303 a 329) | 2,77 (1,43 a 2,90) | 37,3 (22,6 a 58,5) | 61,6 (43,5 a 239) | 13% (13% a 13%) |
+| 1 | 15,0 (13,8 a 15,0) | 45,0 (43,8 a 45,0) | 1,41 (1,37 a 1,51) | 2,87 (1,91 a 4,75) | 2,87 (1,91 a 4,75) | 100% (100% a 100%) |
+| 8 | 105 (103 a 108) | 315 (313 a 323) | 1,43 (1,31 a 2,55) | 39,4 (37,2 a 58,7) | 83,9 (47,2 a 110) | 13% (13% a 14%) |
 
 ### De 1 para 8 workers, nos dois casos
 
 | Passo | 1 worker (passos/s) | 8 workers (passos/s) | Efeito |
 | --- | --- | --- | --- |
-| Vazio | 653 (556 a 656) | 614 (533 a 651) | 0,94× (dentro da variação) |
-| Espera de 20 ms | 43,8 (42,5 a 45,0) | 320 (303 a 329) | 7,31× |
+| Vazio | 576 (498 a 604) | 595 (530 a 656) | 1,03× (dentro da variação) |
+| Espera de 20 ms | 45,0 (43,8 a 45,0) | 315 (313 a 323) | 7,00× |
 
 ### Tamanho do banco, com 1 worker e passos vazios
 
 | Banco | Execuções/s | Passos/s | Passo p50 (ms) | Passo p99 (ms) | Maior passo (ms) | Efeito nos passos/s |
 | --- | --- | --- | --- | --- | --- | --- |
-| Pequeno: 5.000 na fila | 218 (185 a 219) | 653 (556 a 656) | 1,01 (0,998 a 1,11) | 2,39 (1,68 a 4,94) | 5,41 (4,22 a 28,2) | referência |
-| 30.000 execuções concluídas | 203 (174 a 210) | 606 (520 a 631) | 1,02 (1,01 a 1,18) | 2,07 (1,79 a 2,58) | 9,85 (9,01 a 26,2) | 0,93× (dentro da variação) |
-| 30.000 execuções na fila | 213 (181 a 219) | 635 (546 a 655) | 1,03 (0,999 a 1,15) | 1,94 (1,78 a 4,55) | 6,71 (6,14 a 7,48) | 0,97× (dentro da variação) |
+| Pequeno: 5.000 na fila | 193 (166 a 201) | 576 (498 a 604) | 1,12 (1,09 a 1,24) | 3,57 (2,05 a 5,97) | 7,13 (5,39 a 26,5) | referência |
+| 30.000 execuções concluídas | 199 (135 a 208) | 599 (403 a 625) | 1,04 (1,02 a 1,62) | 3,29 (1,91 a 7,75) | 11,4 (9,25 a 26,3) | 1,04× (dentro da variação) |
+| 30.000 execuções na fila | 209 (155 a 213) | 628 (465 a 639) | 1,05 (0,966 a 1,25) | 1,78 (1,72 a 5,36) | 7,10 (6,24 a 28,9) | 1,09× (dentro da variação) |
 
 ### Criar execuções com `startExecution`, uma por vez
 
 | Banco | Execuções/s | p50 (ms) | p99 (ms) | Efeito |
 | --- | --- | --- | --- | --- |
-| Pequeno: 5.000 na fila | 1.675 (1.549 a 1.730) | 0,552 (0,516 a 0,582) | 1,09 (1,03 a 1,31) | referência |
-| 30.000 execuções concluídas | 1.440 (1.329 a 1.472) | 0,552 (0,533 a 0,569) | 1,14 (1,08 a 1,35) | 0,86× |
+| Pequeno: 5.000 na fila | 1.652 (810 a 1.711) | 0,552 (0,539 a 0,712) | 1,11 (1,05 a 5,44) | referência |
+| 30.000 execuções concluídas | 1.201 (1.143 a 1.434) | 0,598 (0,567 a 0,647) | 1,57 (1,06 a 5,69) | 0,73× (dentro da variação) |
 
 ### Disco, variação e conferência
 
-- **Disco:** um commit mínimo leva 0,450 ms (0,448 a 0,478) na mediana, ou 2.091 (1.439 a 2.121) commits/s seguidos. Um passo faz 2 commits, e uma execução de 3 passos, 8. Os do passo respondem por 89% do p50 de um passo vazio, com 1 worker.
-- **Maior variação entre repetições:** 19% da mediana, em passos vazios, 8 workers.
-- **Conferência:** 7.394 execuções e 22.182 passos lidos dos bancos, com o aquecimento, iguais ao que os workers contaram, e 6.165 execuções criadas. Avisos de banco ocupado: 0.
+- **Disco:** um commit mínimo leva 0,470 ms (0,443 a 0,495) na mediana, ou 1.996 (1.343 a 2.107) commits/s seguidos. Um passo faz 2 commits, e uma execução de 3 passos, 8. Os do passo respondem por 84% do p50 de um passo vazio, com 1 worker.
+- **Maior variação entre repetições:** 37% da mediana, em passos vazios, 1 worker, 30.000 execuções concluídas.
+- **Conferência:** 6.994 execuções e 20.982 passos lidos dos bancos, com o aquecimento, iguais ao que os workers contaram, e 5.586 execuções criadas. Avisos de banco ocupado: 0.
 
 <!-- resultados: fim -->
 
@@ -139,7 +156,7 @@ mais longos admitem mais workers.
 - **Todos os cenários em cada repetição, em ordem alternada.** Assim, uma carga passageira na máquina não cai sempre sobre o
   mesmo cenário.
 - **Cada rodada começa com uma cópia nova do banco.** As execuções prontas são cópias de uma que o motor criou e rodou de
-  verdade, porque rodar 30 mil levaria quase meio minuto.
+  verdade, porque rodar 30 mil levaria mais de dois minutos.
 - **Os bancos ficam em `node_modules/.cache`,** e não na pasta temporária do sistema. Em alguns Linux, ela fica na memória, e a
   gravação durável sairia de graça.
 - **Tudo é conferido.** As execuções e os passos que os workers contaram precisam ser os que o banco ganhou. Worker que não
@@ -153,4 +170,5 @@ Se o comando for morto à força, os workers saem sozinhos, mas uma pasta `dee-*
 
 1. Rode `npm run bench` duas vezes seguidas, com a máquina livre, e compare as medianas.
 2. Substitua o trecho entre os comentários `resultados: início` e `resultados: fim` pela saída do comando.
-3. Confira se o resumo do começo ainda vale.
+3. Reescreva a nota "De onde vêm os números" e confira se o resumo do começo ainda vale.
+4. Atualize a seção de desempenho do `README.md` e a do `README.pt-BR.md`.

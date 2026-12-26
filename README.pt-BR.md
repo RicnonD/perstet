@@ -1,12 +1,11 @@
 # Perstet
 
+[![CI](https://github.com/RicnonD/perstet/actions/workflows/ci.yml/badge.svg)](https://github.com/RicnonD/perstet/actions/workflows/ci.yml)
+
+[English](README.md) · **Português**
+
 Motor de execução durável em TypeScript e SQLite. Workflows sobrevivem à queda do processo e retomam de onde pararam,
 sem repetir os passos já concluídos. Roda 100% local: sem servidor, fila externa ou contêiner.
-
-> **In English:** Perstet is a small durable execution engine, in the spirit of Temporal, built with TypeScript and
-> SQLite. A workflow survives a process crash and resumes where it stopped: completed steps never run again, and an
-> interrupted step may run again with the same idempotency key. It runs entirely on your machine, and its guarantees are
-> checked by killing real worker processes. The documentation is in Portuguese.
 
 ## O problema
 
@@ -61,7 +60,7 @@ Linha do tempo (UTC)
   12  2026-12-25 18:24:54.570  WORKFLOW_COMPLETED  {"recibo":"recibo-1","envio":"envio-teclado"}
 ```
 
-O cabeçalho da saída foi omitido.
+O cabeçalho dessa saída e o fim da anterior foram omitidos.
 
 ## Como rodar
 
@@ -102,6 +101,22 @@ Esses comandos já compilam o projeto. Para só compilar, use `npm run build`.
 **Use `npm run cli`, e não `npx perstet`.** O pacote não está publicado no npm. O `npm run` só roda o código desta pasta,
 enquanto o `npx` poderia baixar e executar um pacote de terceiros com o mesmo nome.
 
+## Quando usar, e quando não
+
+O Perstet faz uma parte pequena do que as ferramentas conhecidas fazem.
+
+| | Precisa de | Faz mais sentido quando |
+|---|---|---|
+| **Perstet** | Uma biblioteca e um arquivo SQLite | Tudo roda em uma máquina, e você não quer operar mais um serviço |
+| [Temporal](https://docs.temporal.io/) | Um serviço com Cassandra, MySQL ou PostgreSQL, instalado por você ou contratado como Temporal Cloud. O SQLite é [só para desenvolvimento e testes](https://docs.temporal.io/temporal-service/persistence) | São várias máquinas ou várias linguagens, e a empresa depende do sistema |
+| [Inngest](https://www.inngest.com/docs) | Uma plataforma hospedada ou [um servidor próprio](https://www.inngest.com/docs/self-hosting), que usa SQLite por padrão em uma máquina e PostgreSQL para ir além | As funções são disparadas por eventos ou rodam em serverless, e há passos em paralelo |
+| [BullMQ](https://docs.bullmq.io/), uma fila | Redis, ou [PostgreSQL](https://docs.bullmq.io/guide/postgresql) | São muitas tarefas curtas e independentes. Para uma tarefa não recomeçar do zero, é o seu código que [guarda em que passo parou](https://docs.bullmq.io/patterns/process-step-jobs) |
+
+Não use o Perstet se você precisa de mais de uma máquina, de passos em paralelo no mesmo workflow, de um painel ou de um
+produto com suporte. Ele é um projeto pessoal, na versão 0.0.0. Os [limites](#limites) estão mais abaixo.
+
+As informações sobre as outras ferramentas foram conferidas na documentação oficial de cada uma em dezembro de 2026.
+
 ## Uso
 
 ```ts
@@ -131,6 +146,8 @@ process.once('SIGINT', () => stop.abort());
 await createWorker(store, [pedido]).run(stop.signal);
 db.close();
 ```
+
+O `import` de `'perstet'` funciona nos arquivos desta pasta, como os de `examples/`, depois do build.
 
 Quatro regras para quem escreve um workflow:
 
@@ -243,13 +260,15 @@ WORKFLOW  VERSÃO  NA FILA  EM ANDAMENTO  À ESPERA  DEAD_LETTER  COMPLETED  NA 
 pedido    1       1        0             0         0            0          2026-12-25 20:17:06.091
 pedido    2       0        0             1         0            0          -
 
+2 execuções: 2 PENDING.
+
 Atenção: há execuções prontas há 1 minuto ou mais, e nenhuma da mesma versão está em andamento.
   pedido, versão 1: 1 na fila, a mais antiga desde 2026-12-25 20:17:06.091
 Um worker livre pegaria cada uma em cerca de 1 segundo. Confira se há algum rodando e se ele registra essas versões.
 ```
 
-O aviso é um indício, porque o banco não sabe quais workers estão no ar. Eles também podem estar ocupados com outras
-execuções.
+A lista de execuções, que vem antes, foi omitida. O aviso é um indício, porque o banco não sabe quais workers estão no ar.
+Eles também podem estar ocupados com outras execuções.
 
 `replay` só aceita uma execução em `DEAD_LETTER`. Uma execução concluída, na fila ou em andamento é recusada, sem mudar nada.
 
@@ -307,6 +326,27 @@ O que faz parte do desenho:
 - **Tudo roda em uma máquina.** O SQLite aceita uma gravação por vez e não funciona em disco de rede neste modo.
 - **O histórico só cresce.** Não há limpeza nem compactação.
 - **Entradas, resultados e mensagens de erro ficam no banco como foram gravados.** Não ponha segredos neles.
+
+## Desempenho
+
+O limite é a gravação em disco. Um passo faz duas, e cada uma só retorna depois de chegar ao disco. Medido em **uma única
+máquina**, com Windows, Node.js 22.14 e 12 núcleos lógicos:
+
+| | 1 worker | 8 workers |
+|---|---|---|
+| Passos vazios, só o custo do motor | 576 passos/s (498 a 604) | 595 passos/s (530 a 656) |
+| Passos que esperam 20 ms | 45,0 passos/s (43,8 a 45,0) | 315 passos/s (313 a 323) |
+
+Cada valor é a mediana de cinco repetições, com a menor e a maior entre parênteses.
+
+- **O motor acrescenta 1,12 ms a um passo vazio,** na mediana com 1 worker. Um em cada cem passa de 3,57 ms.
+- **Com passos vazios, mais workers não ajudam.** A diferença da tabela está dentro da variação. Com passos que esperam, 8
+  workers fizeram 7 vezes o trabalho de um.
+- **Os números dependem do disco.** Na mesma máquina, em quatro rodadas que o relatório marcou como instáveis, 1 worker com
+  passos vazios fez de 141 a 458 passos/s.
+
+`npm run bench` mede na sua. O método, todas as rodadas e o que a medição não prova estão em
+[docs/benchmark.md](docs/benchmark.md).
 
 ## Arquitetura
 
