@@ -26,6 +26,7 @@ concluído: toda mudança de estado é um novo evento. Dados operacionais, como 
 | `foreign_keys = ON` | Impede eventos órfãos. |
 | `recursive_triggers = ON` | Faz `INSERT OR REPLACE` disparar os triggers de `DELETE`. Sem isso, ele reescreveria o histórico em silêncio. |
 | `synchronous = FULL` | Um commit confirmado resiste também a queda de energia, não só a `SIGKILL`. O padrão do driver em WAL é `NORMAL`, que não garante isso. |
+| `fullfsync = ON` | Completa o `synchronous = FULL` no macOS, onde o `fsync` comum pode deixar os dados no cache do disco. O [padrão do SQLite](https://www.sqlite.org/pragma.html#pragma_fullfsync) é desligado. Não tem efeito nos outros sistemas. |
 
 ### Por que o `busy_timeout` não basta para ativar o WAL
 
@@ -52,7 +53,7 @@ no arquivo, então as aberturas seguintes não passam por essa disputa.
 - Instalar e testar exige apenas Node.js e `npm install`.
 - O histórico completo serve para replay, auditoria e depuração.
 - O SQLite aceita um escritor por vez, então a vazão de escrita é limitada. `synchronous = FULL` reduz
-  essa vazão em troca de durabilidade.
+  essa vazão em troca de durabilidade. No macOS, o `fullfsync` tende a reduzi-la mais, o que não foi medido.
 - Transações que leem e depois escrevem devem usar `BEGIN IMMEDIATE`. Em WAL, promover uma transação de
   leitura para escrita pode falhar com `SQLITE_BUSY` sem respeitar o `busy_timeout`.
 - O WAL exige que todos os processos estejam na mesma máquina. Discos de rede não são suportados.

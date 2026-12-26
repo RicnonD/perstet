@@ -26,6 +26,8 @@ export function openDatabase(path: string, options: OpenDatabaseOptions = {}): S
   try {
     if (!db.memory) enableWal(db, busyTimeoutMs);
     db.pragma('synchronous = FULL');
+    // Só faz diferença no macOS, onde o `fsync` comum pode deixar os dados no cache do disco.
+    db.pragma('fullfsync = ON');
     db.pragma('foreign_keys = ON');
     // Sem isto, um `INSERT OR REPLACE` apaga a linha antiga sem disparar os triggers de DELETE.
     db.pragma('recursive_triggers = ON');

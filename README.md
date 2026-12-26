@@ -340,10 +340,8 @@ What has not been proven yet:
 
 - **The long chaos test has not run on macOS.** It has run on Windows 11, where the project is developed, and on Linux. On
   macOS, only the tests in `npm test` have run, on Apple silicon. They also kill real processes.
-- **Power loss is not tested.** The database uses `synchronous = FULL` to withstand it, but the chaos test only kills
-  processes.
-- **On macOS, the protection against power loss is weaker.** SQLite only makes the drive empty its own cache there when
-  `fullfsync` is on. It is off by default, and Perstet does not turn it on.
+- **Power loss is not tested.** To withstand it, the database uses `synchronous = FULL` and, for macOS, `fullfsync`. But the
+  chaos test only kills processes.
 - **The chaos test shows what happened in one run.** It does not prove that there are no defects.
 
 What is part of the design:

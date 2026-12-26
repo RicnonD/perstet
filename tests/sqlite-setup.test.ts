@@ -27,6 +27,7 @@ describe('openDatabase em memória', () => {
     expect(readPragma(db, 'foreign_keys')).toBe(1);
     expect(readPragma(db, 'busy_timeout')).toBe(5_000);
     expect(readPragma(db, 'synchronous')).toBe(SYNCHRONOUS_FULL);
+    expect(readPragma(db, 'fullfsync')).toBe(1);
     expect(readPragma(db, 'journal_mode')).toBe('memory');
   });
 
@@ -82,6 +83,7 @@ describe('openDatabase em arquivo', () => {
     expect(readPragma(db, 'foreign_keys')).toBe(1);
     expect(readPragma(db, 'busy_timeout')).toBe(5_000);
     expect(readPragma(db, 'synchronous')).toBe(SYNCHRONOUS_FULL);
+    expect(readPragma(db, 'fullfsync')).toBe(1);
   });
 
   it('respeita o busyTimeoutMs informado', () => {
@@ -103,6 +105,7 @@ describe('openDatabase em arquivo', () => {
     expect(readPragma(second, 'journal_mode')).toBe('wal');
     expect(readPragma(second, 'foreign_keys')).toBe(1);
     expect(readPragma(second, 'synchronous')).toBe(SYNCHRONOUS_FULL);
+    expect(readPragma(second, 'fullfsync')).toBe(1);
   });
 
   it('falha e fecha a conexão quando o arquivo está bloqueado por outra', () => {
