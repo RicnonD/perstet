@@ -1,6 +1,6 @@
 # ADR 0001: SQLite local com log de eventos append-only
 
-- **Status:** aceito
+- **Status:** aceito, complementado pelo [ADR 0010](0010-history-purge.md)
 - **Data:** 2026-12-25
 
 ## Contexto
@@ -57,7 +57,8 @@ no arquivo, então as aberturas seguintes não passam por essa disputa.
 - Transações que leem e depois escrevem devem usar `BEGIN IMMEDIATE`. Em WAL, promover uma transação de
   leitura para escrita pode falhar com `SQLITE_BUSY` sem respeitar o `busy_timeout`.
 - O WAL exige que todos os processos estejam na mesma máquina. Discos de rede não são suportados.
-- O log só cresce. Retenção e compactação ficam para uma decisão futura.
+- O log de uma execução só cresce. Depois que ela termina, ele pode ser apagado por inteiro, quando alguém pede
+  ([ADR 0010](0010-history-purge.md)).
 - O `.npmrc` define `ignore-scripts=true`. Sem isso, um [bug do npm](https://github.com/npm/cli/issues/9837)
   tenta recompilar o `better-sqlite3` ao instalar pelo lockfile e falha em máquinas sem compilador C++. Em
   troca, uma dependência futura que precise de script de instalação vai exigir rever essa opção.

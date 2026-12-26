@@ -232,6 +232,27 @@ createWorker(store, [pedido, pedidoV1]);
 - **O motor não percebe todo esquecimento.** Se a sequência de passos muda e a versão não, a execução vai para `DEAD_LETTER`. Se
   muda só o formato de um resultado, ele não tem como saber.
 
+### Limpeza do histórico
+
+O banco guarda a entrada, os passos e o resultado de tudo o que já rodou. `purgeHistory` apaga os das execuções que terminaram
+há mais tempo que o prazo:
+
+```ts
+import { purgeHistory } from 'perstet';
+
+const { purged } = await purgeHistory(store, { olderThanMs: 30 * 24 * 60 * 60 * 1_000 });
+```
+
+- **A entrada, os passos, o resultado e os sinais somem, sem volta.** Para guardar uma cópia, pare os workers e copie o arquivo
+  do banco antes.
+- **O ID fica.** Criar outra execução com ele continua sendo recusado, então um pedido repetido não é cobrado de novo.
+- **Só sai o que está concluído,** e o prazo conta do fim da execução. O que está na fila, em andamento, à espera ou em
+  `DEAD_LETTER` nunca é tocado.
+- **Nada é automático.** Chame quando quiser, com os workers rodando ou não. Se a limpeza for interrompida, nenhuma execução
+  fica pela metade, e o que falta sai na próxima vez.
+- **Escolha um prazo maior que o tempo em que alguém ainda pode pedir o resultado ou repetir um sinal.** Depois da limpeza,
+  `runExecution` lança `HistoryPurgedError`, e `sendSignal` lança `SignalTooLateError` onde antes respondia `'duplicate'`.
+
 ## CLI
 
 | Comando | O que faz |
@@ -241,13 +262,14 @@ createWorker(store, [pedido, pedidoV1]);
 | `npm run cli -- dlq <banco>` | Lista as execuções em `DEAD_LETTER` e o motivo |
 | `npm run cli -- replay <banco> <execução>` | Devolve à fila uma execução em `DEAD_LETTER` |
 | `npm run cli -- signal <banco> <execução> <chave> [json]` | Envia um sinal, com ou sem valor, para uma execução |
+| `npm run cli -- purge <banco> <dias> [--confirm]` | Conta as execuções concluídas há mais de `<dias>` dias. Com `--confirm`, apaga o histórico delas |
 | `npm run cli -- help` | Mostra a ajuda |
 
 `inspect` e `dlq` abrem o banco só para leitura e podem ser usados com os workers rodando. Textos longos aparecem cortados.
 Ao inspecionar uma execução, `--full` mostra tudo, inclusive a pilha dos erros, que pode expor caminhos da sua máquina.
 
-No PowerShell, escreva o `--` entre aspas quando usar `--full`. Sem elas, o PowerShell descarta o `--`, e a opção não chega
-à CLI:
+No PowerShell, escreva o `--` entre aspas quando usar `--full` ou `--confirm`. Sem elas, o PowerShell descarta o `--`, e a
+opção não chega à CLI:
 
 ```sh
 npm run cli '--' inspect examples/simples.db pedido-2 --full
@@ -281,6 +303,16 @@ npm run cli -- signal loja.db pedido-1042 aprovacao '{"por":"Ana"}'
 O Windows PowerShell 5.1 descarta as aspas de dentro. Nele, escreva `'{\"por\":\"Ana\"}'`. No PowerShell 7, o comando acima
 funciona como está. Um sinal repetido ou atrasado não é gravado, e o comando avisa e sai com o código 1.
 
+`purge` só apaga com `--confirm`. Sem a opção, ele diz quantas execuções sairiam, sem mudar nada. Se o PowerShell descartar o
+`--`, é isso que acontece:
+
+```sh
+npm run cli -- purge loja.db 30
+npm run cli '--' purge loja.db 30 --confirm
+```
+
+As execuções limpas saem da lista de `inspect`, que diz quantas são. Com o ID, `inspect` mostra quando o histórico foi apagado.
+
 O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2 quando o comando está escrito errado.
 
 ## Garantias
@@ -298,6 +330,7 @@ O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2
 | Código mudou, com uma versão nova declarada | Cada execução termina na versão em que nasceu. |
 | Nenhum worker conhece a versão da execução | Ela espera na fila, sem gastar tentativas. |
 | Código mudou a ordem ou o nome dos passos ou das esperas, sem versão nova | A execução vai para `DEAD_LETTER`, sem misturar resultados. |
+| Histórico apagado por uma limpeza | A execução não roda de novo, e o ID continua ocupado. O próprio banco recusa. |
 
 ## Limites
 
@@ -317,14 +350,16 @@ O que faz parte do desenho:
 - **Cada worker roda uma execução por vez,** e cada execução tem um só dono por vez. Mais paralelismo exige mais workers.
 - **Declarar a versão é responsabilidade de quem escreve o workflow,** e o código antigo precisa ficar no projeto enquanto
   houver execuções dele.
-- **Ao atualizar a própria biblioteca, pare antes os workers da anterior.** Se um deles ficar rodando, ele termina o que tem em
-  mãos, não pega mais nada e repete um erro a cada segundo até alguém o parar.
+- **Ao atualizar a própria biblioteca, pare antes os workers da anterior.** Se um deles ficar rodando, o banco protege o
+  histórico, mas o worker pode deixar de pegar trabalho ou repetir um erro a cada segundo até alguém o parar.
 - **Uma espera pode acabar um pouco depois da hora.** Um worker ocioso consulta a fila a cada segundo, por padrão, e um
   ocupado termina antes o que está fazendo. A hora é a do relógio do sistema, então adiantá-lo encurta a espera.
 - **Quem grava no banco pode enviar sinais.** Não há autenticação.
 - **Tudo roda em uma máquina.** O SQLite aceita uma gravação por vez e não funciona em disco de rede neste modo.
-- **O histórico só cresce.** Não há limpeza nem compactação.
-- **Entradas, resultados e mensagens de erro ficam no banco como foram gravados.** Não ponha segredos neles.
+- **O histórico cresce até você pedir uma limpeza,** e ela não encolhe o arquivo: as próximas gravações reaproveitam o espaço
+  livre. De cada execução limpa, sobra uma linha pequena, que guarda o ID.
+- **Entradas, resultados e mensagens de erro ficam no banco como foram gravados.** Não ponha segredos neles: a limpeza não é um
+  apagamento seguro, e partes do que ela apagou podem continuar legíveis no arquivo por um tempo.
 
 ## Desempenho
 
@@ -367,6 +402,7 @@ A única dependência de produção é o `better-sqlite3`. As decisões, com as 
 - [0007: CLI, leitura sem alterar o banco e build](docs/adr/0007-cli-read-only-access-and-build.md)
 - [0008: Espera durável por tempo e por sinal](docs/adr/0008-durable-waits.md)
 - [0009: Versionamento de workflows](docs/adr/0009-workflow-versioning.md)
+- [0010: Limpeza do histórico](docs/adr/0010-history-purge.md)
 
 ## Teste de caos
 
@@ -429,7 +465,7 @@ npm run typecheck
 npm run test:chaos
 ```
 
-`npm test` inclui testes que matam um processo em 15 pontos exatos, inclusive no meio de uma transação.
+`npm test` inclui testes que matam um processo em 20 pontos exatos, inclusive no meio de uma transação.
 A cada Pull Request, o GitHub Actions roda os testes e a checagem de tipos em Linux e macOS, e 60 s do teste de caos em Linux.
 
 ## Licença

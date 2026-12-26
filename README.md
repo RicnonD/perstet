@@ -261,6 +261,28 @@ createWorker(store, [order, orderV1]);
 - **The engine does not catch every oversight.** If the sequence of steps changes and the version does not, the execution goes
   to `DEAD_LETTER`. If only the shape of a result changes, the engine has no way to know.
 
+### Cleaning up the history
+
+The database keeps the input, the steps and the result of everything that has run. `purgeHistory` erases those of the
+executions that finished longer ago than the limit you give:
+
+```ts
+import { purgeHistory } from 'perstet';
+
+const { purged } = await purgeHistory(store, { olderThanMs: 30 * 24 * 60 * 60 * 1_000 });
+```
+
+- **The input, the steps, the result and the signals are gone for good.** To keep a copy, stop the workers and copy the
+  database file first.
+- **The ID stays.** Creating another execution with it is still refused, so a repeated order is not charged again.
+- **Only completed executions are cleaned up,** and the age counts from when each one finished. Anything queued, running,
+  waiting or in `DEAD_LETTER` is never touched.
+- **Nothing is automatic.** Call it whenever you want, with workers running or not. If the cleanup is interrupted, no execution
+  is left halfway, and the next call erases the rest.
+- **Choose a limit longer than the time in which someone may still ask for the result or repeat a signal.** After the cleanup,
+  `runExecution` throws `HistoryPurgedError`, and `sendSignal` throws `SignalTooLateError` where it used to answer
+  `'duplicate'`.
+
 ## CLI
 
 | Command | What it does |
@@ -270,13 +292,14 @@ createWorker(store, [order, orderV1]);
 | `npm run cli -- dlq <database>` | Lists the executions in `DEAD_LETTER` and why they are there |
 | `npm run cli -- replay <database> <execution>` | Puts an execution in `DEAD_LETTER` back in the queue |
 | `npm run cli -- signal <database> <execution> <key> [json]` | Sends a signal to an execution, with or without a value |
+| `npm run cli -- purge <database> <days> [--confirm]` | Counts the executions completed more than `<days>` days ago. With `--confirm`, erases their history |
 | `npm run cli -- help` | Shows the help |
 
 `inspect` and `dlq` open the database read-only and can be used while workers are running. Long texts are cut short. When
 inspecting one execution, `--full` shows everything, including error stacks, which may reveal paths on your machine.
 
-In PowerShell, put quotes around the `--` when you use `--full`. Without them, PowerShell drops the `--`, and the option never
-reaches the CLI:
+In PowerShell, put quotes around the `--` when you use `--full` or `--confirm`. Without them, PowerShell drops the `--`, and
+the option never reaches the CLI:
 
 ```sh
 npm run cli '--' inspect examples/simples.db pedido-2 --full
@@ -313,6 +336,17 @@ npm run cli -- signal shop.db order-1042 approval '{"by":"Ana"}'
 Windows PowerShell 5.1 drops the inner quotes. There, write `'{\"by\":\"Ana\"}'`. In PowerShell 7, the command above works as
 is. A repeated or late signal is not recorded, and the command says so and exits with code 1.
 
+`purge` only erases with `--confirm`. Without it, it tells you how many executions would be cleaned up and changes nothing. If
+PowerShell drops the `--`, that is what happens:
+
+```sh
+npm run cli -- purge shop.db 30
+npm run cli '--' purge shop.db 30 --confirm
+```
+
+Cleaned-up executions leave the list in `inspect`, which says how many there are. Given the ID, `inspect` shows when the history
+was erased.
+
 The exit code is 0 when the command succeeds, 1 when the request fails and 2 when the command is written incorrectly.
 
 ## Guarantees
@@ -330,6 +364,7 @@ The exit code is 0 when the command succeeds, 1 when the request fails and 2 whe
 | The code changed, with a new version declared | Each execution finishes on the version it started on. |
 | No worker knows the execution's version | It waits in the queue, using up no attempts. |
 | The code changed the order or the names of steps or waits, with no new version | The execution goes to `DEAD_LETTER`, without mixing up results. |
+| The history was erased by a cleanup | The execution never runs again, and the ID stays taken. The database itself enforces it. |
 
 ## Limits
 
@@ -350,14 +385,16 @@ What is part of the design:
   workers.
 - **Declaring versions is up to whoever writes the workflow,** and the old code has to stay in the project while it still has
   executions.
-- **When you update the library itself, stop the workers of the previous one first.** If one keeps running, it finishes what
-  it has in hand, picks up nothing else and repeats an error every second until someone stops it.
+- **When you update the library itself, stop the workers of the previous one first.** If one keeps running, the database
+  protects the history, but the worker may stop picking up work or repeat an error every second until someone stops it.
 - **A wait may end a little late.** By default, an idle worker checks the queue every second, and a busy one finishes what it
   is doing first. Time comes from the system clock, so setting it forward shortens the wait.
 - **Anyone who can write to the database can send signals.** There is no authentication.
 - **Everything runs on one machine.** SQLite accepts one write at a time and does not work on a network drive in this mode.
-- **The history only grows.** There is no cleanup or compaction.
-- **Inputs, results and error messages are stored in the database as they are.** Don't put secrets in them.
+- **The history grows until you ask for a cleanup,** and the cleanup does not shrink the file: later writes reuse the free
+  space. Each cleaned-up execution leaves a small row behind, which holds the ID.
+- **Inputs, results and error messages are stored in the database as they are.** Don't put secrets in them: the cleanup is not a
+  secure erase, and parts of what it erased may stay readable in the file for a while.
 
 ## Performance
 
@@ -401,6 +438,7 @@ architecture decision records, in Portuguese:
 - [0007: CLI, reading without changing the database, and build](docs/adr/0007-cli-read-only-access-and-build.md)
 - [0008: Durable waits for time and signals](docs/adr/0008-durable-waits.md)
 - [0009: Workflow versioning](docs/adr/0009-workflow-versioning.md)
+- [0010: History cleanup](docs/adr/0010-history-purge.md)
 
 ## Chaos test
 
@@ -441,7 +479,7 @@ npm run typecheck
 npm run test:chaos
 ```
 
-`npm test` includes tests that kill a process at 15 exact points, including the middle of a transaction. For every
+`npm test` includes tests that kill a process at 20 exact points, including the middle of a transaction. For every
 pull request, GitHub Actions runs the tests and the type check on Linux and macOS, and 60 s of the chaos test on Linux.
 
 ## License

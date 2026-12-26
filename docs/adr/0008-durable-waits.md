@@ -1,6 +1,6 @@
 # ADR 0008: Espera durável por tempo e por sinal
 
-- **Status:** aceito, complementado pelo [ADR 0009](0009-workflow-versioning.md)
+- **Status:** aceito, complementado pelos ADRs [0009](0009-workflow-versioning.md) e [0010](0010-history-purge.md)
 - **Data:** 2026-12-25
 
 ## Contexto
