@@ -88,6 +88,41 @@ const MIGRATIONS: readonly string[] = [
   DROP INDEX executions_pending;
   CREATE INDEX executions_ready ON executions (workflow, workflow_version, next_attempt_at) WHERE status = 'PENDING';
   `,
+  `
+  -- Hora em que o histórico da execução foi apagado (ADR 0010). A linha fica, porque é ela que guarda o ID.
+  ALTER TABLE executions ADD COLUMN purged_at INTEGER CHECK (purged_at IS NULL OR status = 'COMPLETED');
+
+  CREATE TRIGGER executions_purge_is_final BEFORE UPDATE OF purged_at ON executions WHEN OLD.purged_at IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'a limpeza do histórico não pode ser desfeita'); END;
+
+  -- Enquanto há eventos, a chave estrangeira também impede isto. Depois da limpeza, só estes gatilhos.
+  CREATE TRIGGER executions_reject_delete BEFORE DELETE ON executions
+    BEGIN SELECT RAISE(ABORT, 'a linha da execução guarda o ID, que não pode ser usado de novo'); END;
+
+  CREATE TRIGGER executions_reject_new_id BEFORE UPDATE OF id ON executions
+    BEGIN SELECT RAISE(ABORT, 'a linha da execução guarda o ID, que não pode ser usado de novo'); END;
+
+  -- NOT EXISTS nunca dá NULL: na dúvida, como em um evento sem execução, recusa.
+  DROP TRIGGER events_reject_delete;
+  CREATE TRIGGER events_reject_delete BEFORE DELETE ON events
+    WHEN NOT EXISTS (SELECT 1 FROM executions WHERE id = OLD.execution_id AND purged_at IS NOT NULL)
+    BEGIN SELECT RAISE(ABORT, 'events é append-only'); END;
+
+  DROP TRIGGER signals_reject_delete;
+  CREATE TRIGGER signals_reject_delete BEFORE DELETE ON signals
+    WHEN NOT EXISTS (SELECT 1 FROM executions WHERE id = OLD.execution_id AND purged_at IS NOT NULL)
+    BEGIN SELECT RAISE(ABORT, 'signals é append-only'); END;
+
+  -- Um processo da versão 4 que já esteja com o banco aberto não conhece purged_at. Ele vê um histórico vazio e tentaria
+  -- recomeçar o workflow. Aqui, a gravação de STEP_STARTED falha antes de o passo rodar.
+  CREATE TRIGGER events_reject_purged BEFORE INSERT ON events
+    WHEN EXISTS (SELECT 1 FROM executions WHERE id = NEW.execution_id AND purged_at IS NOT NULL)
+    BEGIN SELECT RAISE(ABORT, 'o histórico desta execução foi apagado'); END;
+
+  CREATE TRIGGER signals_reject_purged BEFORE INSERT ON signals
+    WHEN EXISTS (SELECT 1 FROM executions WHERE id = NEW.execution_id AND purged_at IS NOT NULL)
+    BEGIN SELECT RAISE(ABORT, 'o histórico desta execução foi apagado'); END;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

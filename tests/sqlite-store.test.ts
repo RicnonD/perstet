@@ -32,6 +32,7 @@ describe('createSqliteStore', () => {
     expect(store.loadExecution('exec-1')).toEqual({
       workflowName: 'pedido',
       workflowVersion: 1,
+      purgedAt: null,
       events: [
         { type: 'WORKFLOW_STARTED', payload: '{"id":"42"}' },
         { type: 'STEP_STARTED', stepKey: 'a' },
@@ -61,6 +62,7 @@ describe('createSqliteStore', () => {
     expect(store.loadExecution('exec-1')).toEqual({
       workflowName: 'pedido',
       workflowVersion: 1,
+      purgedAt: null,
       events: [{ type: 'WORKFLOW_STARTED', payload: '{"id":"42"}' }],
     });
   });

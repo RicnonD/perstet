@@ -29,26 +29,26 @@ function runExample(name: string): string {
   return stdout;
 }
 
-function perstet(...args: string[]): string {
-  const { exitCode, stdout, stderr } = runCli(args);
+async function perstet(...args: string[]): Promise<string> {
+  const { exitCode, stdout, stderr } = await runCli(args);
   expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' });
   return stdout;
 }
 
 describe('examples/simples.ts', () => {
-  it('conclui um pedido e deixa o outro em dead-letter, também quando roda de novo', () => {
+  it('conclui um pedido e deixa o outro em dead-letter, também quando roda de novo', async () => {
     const database = join(directory, 'examples/simples.db');
     const first = runExample('simples');
 
     expect(first).toContain('pedido-1 terminou');
     expect(runExample('simples')).toBe(first);
-    expect(perstet('inspect', database)).toContain('2 execuções: 1 COMPLETED, 1 DEAD_LETTER.');
-    expect(perstet('dlq', database)).toMatch(/pedido-2 .+ PermanentError: CEP inválido/);
+    expect(await perstet('inspect', database)).toContain('2 execuções: 1 COMPLETED, 1 DEAD_LETTER.');
+    expect(await perstet('dlq', database)).toMatch(/pedido-2 .+ PermanentError: CEP inválido/);
   });
 });
 
 describe('examples/queda.ts', () => {
-  it('o passo concluído não se repete, e o interrompido se repete com a mesma chave, sem cobrar de novo', () => {
+  it('o passo concluído não se repete, e o interrompido se repete com a mesma chave, sem cobrar de novo', async () => {
     const lines = runExample('queda').split('\n');
     const from = (worker: string, step: string) =>
       lines.filter((line) => line.startsWith(`[worker ${worker}] ${step}: `));
@@ -61,7 +61,7 @@ describe('examples/queda.ts', () => {
     expect(keyOf('2')).toBe(keyOf('1'));
     expect(lines).toContain('Cobranças feitas pelo gateway: 1.');
 
-    const timeline = perstet('inspect', join(directory, 'examples/queda.db'), 'pedido-1');
+    const timeline = await perstet('inspect', join(directory, 'examples/queda.db'), 'pedido-1');
     expect(timeline).toContain('Tentativas  2, com 1 falha');
     expect(timeline).toContain('LeaseExpiredError');
     expect(timeline).toContain('cobrar (2ª vez)');
@@ -70,7 +70,7 @@ describe('examples/queda.ts', () => {
 });
 
 describe('examples/espera.ts', () => {
-  it('o sinal libera um pedido, e o prazo sem resposta cancela o outro', () => {
+  it('o sinal libera um pedido, e o prazo sem resposta cancela o outro', async () => {
     const lines = runExample('espera').split('\n');
     const steps = lines.filter((line) => line.startsWith('['));
 
@@ -84,8 +84,8 @@ describe('examples/espera.ts', () => {
     expect(lines).toContain('pedido-2: cancelado');
 
     const database = join(directory, 'examples/espera.db');
-    expect(perstet('inspect', database)).toContain('2 execuções: 2 COMPLETED.');
-    const timeline = perstet('inspect', database, 'pedido-1');
+    expect(await perstet('inspect', database)).toContain('2 execuções: 2 COMPLETED.');
+    const timeline = await perstet('inspect', database, 'pedido-1');
     expect(timeline).toMatch(/Tentativas +3\n/);
     expect(timeline).toMatch(/WAIT_COMPLETED +sinal aprovacao/);
     expect(timeline).toMatch(/WAIT_COMPLETED +separacao/);
@@ -93,7 +93,7 @@ describe('examples/espera.ts', () => {
 });
 
 describe('examples/versoes.ts', () => {
-  it('o pedido antigo espera um worker que conheça a versão dele e termina nela', () => {
+  it('o pedido antigo espera um worker que conheça a versão dele e termina nela', async () => {
     const lines = runExample('versoes').split('\n');
 
     expect(lines.filter((line) => line.startsWith('['))).toEqual([
@@ -107,7 +107,7 @@ describe('examples/versoes.ts', () => {
     expect(waiting).toBeGreaterThan(lines.indexOf('[versão 2] enviar: monitor'));
     expect(waiting).toBeLessThan(lines.indexOf('[versão 1] enviar: teclado'));
 
-    const listing = perstet('inspect', join(directory, 'examples/versoes.db'));
+    const listing = await perstet('inspect', join(directory, 'examples/versoes.db'));
     expect(listing).toMatch(/^pedido +1 +0 +0 +0 +0 +1 +-$/m);
     expect(listing).toMatch(/^pedido +2 +0 +0 +0 +0 +1 +-$/m);
   });

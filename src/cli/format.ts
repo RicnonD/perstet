@@ -23,6 +23,20 @@ export function formatExecutions(executions: readonly ExecutionSummary[], now: n
   }));
   const summary = totals.filter(({ count }) => count > 0).map(({ status, count }) => `${count} ${status}`);
   const versions = summarizeVersions(executions, now);
+  // As limpas já terminaram e podem ser milhares: na lista, esconderiam as que ainda importam.
+  const listed = executions.filter(({ purgedAt }) => purgedAt === null);
+  return [
+    ...formatList(listed, now),
+    ...formatVersions(versions),
+    '',
+    `${plural(executions.length, 'execução', 'execuções')}: ${summary.join(', ')}.`,
+    ...formatPurged(executions.length - listed.length),
+    ...formatStalled(versions, now),
+  ].join('\n');
+}
+
+function formatList(executions: readonly ExecutionSummary[], now: number): string[] {
+  if (executions.length === 0) return [];
   return [
     ...formatTable([
       ['EXECUÇÃO', 'WORKFLOW', 'VERSÃO', 'CRIADA EM (UTC)', 'ESTADO'],
@@ -35,11 +49,13 @@ export function formatExecutions(executions: readonly ExecutionSummary[], now: n
       ]),
     ]),
     '',
-    ...formatVersions(versions),
-    '',
-    `${plural(executions.length, 'execução', 'execuções')}: ${summary.join(', ')}.`,
-    ...formatStalled(versions, now),
-  ].join('\n');
+  ];
+}
+
+function formatPurged(count: number): string[] {
+  if (count === 0) return [];
+  const purged = plural(count, 'execução', 'execuções');
+  return [`Fora da lista: ${purged} COMPLETED com o histórico apagado. Para conferir um ID, use inspect com ele.`];
 }
 
 /** As execuções de uma versão de um workflow, contadas pelo que falta para cada uma andar. */
@@ -154,6 +170,17 @@ export interface DetailsOptions {
 }
 
 export function formatDetails(execution: ExecutionDetails, { now, full }: DetailsOptions): string {
+  const identity = [
+    ['Workflow', `${escapeControl(execution.workflowName)}, versão ${execution.workflowVersion}`],
+    ['Estado', formatStatus(execution, now)],
+    ['Criada em', formatTime(execution.createdAt)],
+  ];
+  if (execution.purgedAt !== null) {
+    return joinDetails(execution, [...identity, ['Histórico', `apagado em ${formatTime(execution.purgedAt)}`]], [
+      'A entrada, os passos, o resultado e os sinais não estão mais no banco. O ID continua ocupado.',
+    ]);
+  }
+
   const show = full ? escapeControl : clip;
   const events = execution.timeline.map(({ event }) => event);
   const count = (type: ExecutionEvent['type']) => events.filter((event) => event.type === type).length;
@@ -164,9 +191,7 @@ export function formatDetails(execution: ExecutionDetails, { now, full }: Detail
   const unfinishedSteps = startedSteps.size - completedSteps;
 
   const fields = [
-    ['Workflow', `${escapeControl(execution.workflowName)}, versão ${execution.workflowVersion}`],
-    ['Estado', formatStatus(execution, now)],
-    ['Criada em', formatTime(execution.createdAt)],
+    ...identity,
     ['Tentativas', count('ATTEMPT_STARTED') + (failures > 0 ? `, com ${plural(failures, 'falha', 'falhas')}` : '')],
     [
       'Passos',
@@ -184,15 +209,11 @@ export function formatDetails(execution: ExecutionDetails, { now, full }: Detail
     ]),
   ];
 
-  return [
-    `Execução ${escapeControl(execution.id)}`,
-    '',
-    ...formatTable(fields).map((line) => `  ${line}`),
-    '',
-    'Linha do tempo (UTC)',
-    '',
-    ...formatTimeline(execution, show, full),
-  ].join('\n');
+  return joinDetails(execution, fields, ['Linha do tempo (UTC)', '', ...formatTimeline(execution, show, full)]);
+}
+
+function joinDetails({ id }: ExecutionDetails, fields: readonly string[][], body: readonly string[]): string {
+  return [`Execução ${escapeControl(id)}`, '', ...formatTable(fields).map((line) => `  ${line}`), '', ...body].join('\n');
 }
 
 function formatTimeline({ timeline }: ExecutionDetails, show: ShowText, full: boolean): string[] {
@@ -341,6 +362,6 @@ function formatTable(rows: readonly (readonly string[])[]): string[] {
   );
 }
 
-function plural(count: number, one: string, many: string): string {
+export function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }

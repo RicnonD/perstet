@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { purgeHistory } from '../src/core/purge.js';
 import { openDatabase, type SqliteDatabase } from '../src/store/database.js';
 import { type ExecutionReader, openReader } from '../src/store/sqlite-reader.js';
 import { createSqliteStore, type SqliteStore } from '../src/store/sqlite-store.js';
@@ -62,6 +63,7 @@ describe('leitura', () => {
         nextAttemptAt: createdAt,
         leaseExpiresAt: clock.now() + LEASE_MS,
         wait: null,
+        purgedAt: null,
       },
       {
         id: 'a',
@@ -72,6 +74,7 @@ describe('leitura', () => {
         nextAttemptAt: clock.now(),
         leaseExpiresAt: null,
         wait: null,
+        purgedAt: null,
       },
     ]);
   });
@@ -147,6 +150,27 @@ describe('leitura', () => {
     expect(read().listDeadLetters()).toEqual([
       { id: 'b', workflowName: 'pedido', workflowVersion: 1, failedAt: clock.now(), failure },
     ]);
+  });
+
+  it('conta o que a limpeza alcançaria, com o mesmo critério dela, e depois diz quando cada uma foi limpa', async () => {
+    for (const id of ['antiga', 'exata', 'pendente']) {
+      store.createExecution({ id, workflowName: 'pedido', workflowVersion: 1, input: null });
+    }
+    store.appendEvent('antiga', 2, { type: 'WORKFLOW_COMPLETED', payload: null });
+    clock.freeze(1);
+    store.appendEvent('exata', 2, { type: 'WORKFLOW_COMPLETED', payload: null });
+    clock.freeze(10);
+
+    expect(read().countPurgeable(clock.now() - 10)).toBe(1);
+    await expect(purgeHistory(store, { olderThanMs: 10 })).resolves.toEqual({ purged: 1 });
+    expect(read().countPurgeable(clock.now() - 10)).toBe(0);
+
+    expect(read().listExecutions().map(({ id, purgedAt }) => [id, purgedAt])).toEqual([
+      ['antiga', clock.now()],
+      ['exata', null],
+      ['pendente', null],
+    ]);
+    expect(read().findExecution('antiga')).toMatchObject({ status: 'COMPLETED', purgedAt: clock.now(), timeline: [] });
   });
 
   it('vê o último estado confirmado enquanto outra conexão grava, sem esperar por ela', () => {
@@ -228,7 +252,7 @@ describe('caminhos e bancos recusados', () => {
   it('o banco de outro programa, mesmo com o mesmo número de versão', () => {
     const path = join(directory, 'outro.db');
     const other = openDatabase(path);
-    other.exec('CREATE TABLE clientes (nome TEXT); PRAGMA user_version = 4');
+    other.exec('CREATE TABLE clientes (nome TEXT); PRAGMA user_version = 5');
     other.close();
 
     expect(() => openReader(path)).toThrow('não é um banco deste motor');
@@ -240,7 +264,7 @@ describe('caminhos e bancos recusados', () => {
   ])('um schema de versão %s', (_name, version, advice) => {
     db.pragma(`user_version = ${version}`);
 
-    expect(() => openReader(file)).toThrow(`está na versão ${version} do schema, e esta consulta lê a 4. ${advice}`);
+    expect(() => openReader(file)).toThrow(`está na versão ${version} do schema, e esta consulta lê a 5. ${advice}`);
     expect(db.pragma('user_version', { simple: true })).toBe(version);
   });
 
