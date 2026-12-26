@@ -1,4 +1,4 @@
-# Roda os testes em Linux a cada Pull Request e a cada push na main.
+# Roda os testes em Linux e macOS, e o teste de caos em Linux, a cada Pull Request e a cada push na main.
 name: CI
 
 on:
@@ -11,7 +11,15 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # A proteção da main exige um check chamado "test", que é o de Linux. Trocar o nome dele trava os merges.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: test, os: ubuntu-latest }
+          - { name: macos, os: macos-latest }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       # Presas a um commit, porque uma tag pode passar a apontar para outro código.
@@ -24,3 +32,17 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci
+      # A semente muda a cada execução do CI e aparece no relatório. Repetir a mesma execução repete a semente.
+      - run: npm run test:chaos "$GITHUB_RUN_ID" 60
