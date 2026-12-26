@@ -308,10 +308,8 @@ O que ainda não foi provado:
 
 - **O teste de caos longo não rodou no macOS.** Ele já rodou no Windows 11, onde o projeto é desenvolvido, e em Linux. No
   macOS, só rodaram os testes de `npm test`, em Apple silicon. Eles também matam processos reais.
-- **Queda de energia não é testada.** O banco usa `synchronous = FULL` para resistir a ela, mas o teste de caos só mata
-  processos.
-- **No macOS, a proteção contra queda de energia é menor.** Lá, o SQLite só faz o disco esvaziar o próprio cache com
-  `fullfsync` ligado. O padrão é desligado, e o Perstet não o liga.
+- **Queda de energia não é testada.** Para resistir a ela, o banco usa `synchronous = FULL` e, por causa do macOS,
+  `fullfsync`. Mas o teste de caos só mata processos.
 - **O teste de caos mostra o que aconteceu em uma rodada.** Ele não prova a ausência de defeitos.
 
 O que faz parte do desenho:
