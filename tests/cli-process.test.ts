@@ -126,4 +126,4 @@ it('consultas e replay com workers gravando não falham nem atrapalham os worker
   });
   expect(verdict.violations).toEqual([]);
   expect(verdict.stats).toMatchObject({ executions: inputs.length - 1, expiredLeases: 0, repeatedSteps: 0 });
-}, 30_000);
+});
