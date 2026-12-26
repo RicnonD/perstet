@@ -66,7 +66,7 @@ describe('examples/queda.ts', () => {
     expect(timeline).toContain('LeaseExpiredError');
     expect(timeline).toContain('cobrar (2ª vez)');
     expect(timeline).not.toContain('reservar (2ª vez)');
-  }, 20_000);
+  });
 });
 
 describe('examples/espera.ts', () => {
@@ -89,7 +89,7 @@ describe('examples/espera.ts', () => {
     expect(timeline).toMatch(/Tentativas +3\n/);
     expect(timeline).toMatch(/WAIT_COMPLETED +sinal aprovacao/);
     expect(timeline).toMatch(/WAIT_COMPLETED +separacao/);
-  }, 20_000);
+  });
 });
 
 describe('examples/versoes.ts', () => {
