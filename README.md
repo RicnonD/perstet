@@ -1,26 +1,46 @@
 # Perstet
 
-Motor de execução durável em TypeScript e SQLite. Workflows sobrevivem à queda do processo e retomam de onde pararam,
-sem repetir os passos já concluídos. Roda 100% local: sem servidor, fila externa ou contêiner.
+[![CI](https://github.com/RicnonD/perstet/actions/workflows/ci.yml/badge.svg)](https://github.com/RicnonD/perstet/actions/workflows/ci.yml)
 
-> **In English:** Perstet is a small durable execution engine, in the spirit of Temporal, built with TypeScript and
-> SQLite. A workflow survives a process crash and resumes where it stopped: completed steps never run again, and an
-> interrupted step may run again with the same idempotency key. It runs entirely on your machine, and its guarantees are
-> checked by killing real worker processes. The documentation is in Portuguese.
+**English** · [Português](README.pt-BR.md)
 
-## O problema
+Perstet is a small durable execution engine for TypeScript, built on SQLite. You write a workflow as an ordinary async
+function. If the process crashes halfway through, another worker picks the workflow up where it stopped, without repeating
+the steps that had already finished.
 
-Um pedido passa por três sistemas: reservar o item, cobrar o cliente e agendar a entrega. Se o processo morrer logo depois
-da cobrança, o que fazer ao voltar? Recomeçar pode cobrar duas vezes. Desistir deixa um pedido pago que nunca sai.
+It is meant for Node.js programs that run on one machine and must not lose their place: processing orders, waiting days for
+an approval, calling a chain of APIs. There is no server, external queue or container to run.
 
-A saída comum é espalhar colunas de status, tarefas agendadas e tentativas pelo código. Um motor de execução durável
-resolve isso em um lugar só: grava cada passo concluído em um histórico e, depois da queda, roda o workflow de novo
-aproveitando o que já foi feito.
+```ts
+const order = workflow('order', async ({ step }, { item, amount }: OrderInput) => {
+  await step('reserve', () => inventory.reserve(item));
+  const receipt = await step('charge', ({ idempotencyKey }) => payments.charge(amount, idempotencyKey));
+  await step('ship', () => shipping.schedule(item));
+  return receipt;
+});
+```
 
-## Demonstração
+If the process dies after `charge` is recorded, the next worker goes straight to `ship`. If it dies in the middle of
+`charge`, that step runs again with the same idempotency key, so the payment provider can recognize the repeat.
 
-Em `npm run example:queda`, um worker se mata com `SIGKILL` no pior momento: depois de cobrar e antes de gravar que
-cobrou.
+> **Before you start.** The project is written in Portuguese: code comments, example code, CLI output, error messages and
+> design documents. This page explains the output it shows. Perstet is a personal project at version 0.0.0 and is not
+> published on npm, so you run it from a copy of this repository.
+
+## The problem
+
+An order goes through three systems: reserve the item, charge the customer, schedule the delivery. If the process dies right
+after the charge, what should it do when it comes back? Starting over may charge twice. Giving up leaves a paid order that
+never ships.
+
+The usual fix is to scatter status columns, scheduled jobs and retries across the code. A durable execution engine solves it
+in one place: it records each finished step in a history and, after a crash, runs the workflow again using what was already
+done.
+
+## See it survive a crash
+
+In `npm run example:queda` (*queda* means crash), a worker kills itself with `SIGKILL` at the worst possible moment: after
+charging the customer and before recording that it did.
 
 ```text
 [worker 1] reservar: teclado separado
@@ -36,11 +56,14 @@ O worker 1 morreu. O banco sabe que "cobrar" começou, mas não que terminou.
 Cobranças feitas pelo gateway: 1.
 ```
 
-- **`reservar` já estava concluído e não rodou de novo.**
-- **`cobrar` foi interrompido e rodou de novo, com a mesma chave.** O motor não tem como saber se a cobrança aconteceu.
-  Quem evita a cobrança dupla é o gateway, que reconhece a chave.
+In English: worker 1 reserves a keyboard, charges R$ 250 and dies. Worker 2 waits for worker 1's lease to expire, charges
+with the same key, is told it was already paid, and ships. The gateway charged once.
 
-O histórico conta o que houve:
+- **`reservar` (reserve) had finished and did not run again.**
+- **`cobrar` (charge) was interrupted and ran again, with the same key.** The engine cannot know whether the charge went
+  through. What prevents the double charge is the gateway, which recognizes the key.
+
+The history tells the story:
 
 ```text
 > npm run cli -- inspect examples/queda.db pedido-1
@@ -61,19 +84,21 @@ Linha do tempo (UTC)
   12  2026-12-25 18:24:54.570  WORKFLOW_COMPLETED  {"recibo":"recibo-1","envio":"envio-teclado"}
 ```
 
-O cabeçalho da saída foi omitido.
+This is a timeline (*linha do tempo*) of two attempts (*tentativas*). The first failed because the worker stopped renewing
+its lease, and `cobrar` then started for the second time (*2ª vez*). The header of this output and the end of the previous one
+were left out.
 
-## Como rodar
+## Try it
 
-Você precisa só do Node.js 22.12 ou mais novo. Na pasta do projeto:
+All you need is Node.js 22.12 or newer. In the project folder:
 
 ```sh
 npm ci
 npm run example:queda
 ```
 
-O segundo exemplo termina um pedido e manda outro para dead-letter, por um erro que repetir não resolve. Com o banco que
-ele deixa, dá para experimentar a CLI:
+The second example finishes one order and sends another to the dead-letter state, because of an error that retrying cannot
+fix. The database it leaves behind is a good place to try the CLI:
 
 ```sh
 npm run example:simples
@@ -83,306 +108,333 @@ npm run cli -- inspect examples/simples.db pedido-2
 npm run cli -- replay examples/simples.db pedido-2
 ```
 
-No terceiro, dois pedidos esperam a aprovação de uma pessoa: um recebe a resposta, e no outro o prazo acaba.
+In the third, two orders wait for a person's approval. One gets an answer, and the other runs out of time.
 
 ```sh
 npm run example:espera
 npm run cli -- inspect examples/espera.db pedido-1
 ```
 
-No quarto, o código muda com um pedido em andamento: o antigo termina no código antigo, e o novo já nasce no novo.
+In the fourth, the code changes while an order is in progress. The old order finishes on the old code, and the new one starts
+on the new code.
 
 ```sh
 npm run example:versoes
 npm run cli -- inspect examples/versoes.db
 ```
 
-Esses comandos já compilam o projeto. Para só compilar, use `npm run build`.
+These commands already compile the project. To compile it and nothing else, use `npm run build`.
 
-**Use `npm run cli`, e não `npx perstet`.** O pacote não está publicado no npm. O `npm run` só roda o código desta pasta,
-enquanto o `npx` poderia baixar e executar um pacote de terceiros com o mesmo nome.
+**Use `npm run cli`, not `npx perstet`.** The package is not published on npm. `npm run` only runs the code in this folder,
+while `npx` could download and execute someone else's package with the same name.
 
-## Uso
+## When to use it, and when not to
+
+Perstet does a small part of what the established tools do.
+
+| | What it needs | Choose it when |
+|---|---|---|
+| **Perstet** | A library and one SQLite file | Everything runs on one machine, and you don't want to operate another service |
+| [Temporal](https://docs.temporal.io/) | A service backed by Cassandra, MySQL or PostgreSQL, self-hosted or bought as Temporal Cloud. SQLite is [for development and testing only](https://docs.temporal.io/temporal-service/persistence) | You have several machines or several languages, and the business depends on the system |
+| [Inngest](https://www.inngest.com/docs) | A hosted platform or [a server of your own](https://www.inngest.com/docs/self-hosting), which uses SQLite by default on a single node and PostgreSQL to go beyond that | Functions are triggered by events or run on serverless, and you want steps in parallel |
+| [BullMQ](https://docs.bullmq.io/), a job queue | Redis, or [PostgreSQL](https://docs.bullmq.io/guide/postgresql) | You have many short, independent jobs. To keep a job from starting over, your own code [saves which step it reached](https://docs.bullmq.io/patterns/process-step-jobs) |
+
+Don't use Perstet if you need more than one machine, parallel steps within a workflow, a dashboard, or a product with
+support. The [limits](#limits) are listed below.
+
+What this table says about the other tools was checked against their official documentation in December 2026.
+
+## Usage
 
 ```ts
 import { createSqliteStore, createWorker, openDatabase, startExecution, workflow } from 'perstet';
-import { entregas, estoque, pagamentos } from './servicos.js';
+import { inventory, payments, shipping } from './services.js';
 
-interface PedidoInput {
+interface OrderInput {
   readonly item: string;
-  readonly valor: number;
+  readonly amount: number;
 }
 
-const pedido = workflow('pedido', async ({ step }, { item, valor }: PedidoInput) => {
-  await step('reservar', () => estoque.reservar(item));
-  const recibo = await step('cobrar', ({ idempotencyKey }) => pagamentos.cobrar(valor, idempotencyKey));
-  await step('enviar', () => entregas.agendar(item));
-  return recibo;
+const order = workflow('order', async ({ step }, { item, amount }: OrderInput) => {
+  await step('reserve', () => inventory.reserve(item));
+  const receipt = await step('charge', ({ idempotencyKey }) => payments.charge(amount, idempotencyKey));
+  await step('ship', () => shipping.schedule(item));
+  return receipt;
 });
 
-const db = openDatabase('loja.db');
+const db = openDatabase('shop.db');
 const store = createSqliteStore(db);
 
-// O ID próprio impede criar o mesmo pedido duas vezes.
-startExecution(store, pedido, { item: 'teclado', valor: 250 }, { executionId: 'pedido-1042' });
+// Choosing the ID yourself makes it impossible to create the same order twice.
+startExecution(store, order, { item: 'keyboard', amount: 250 }, { executionId: 'order-1042' });
 
 const stop = new AbortController();
 process.once('SIGINT', () => stop.abort());
-await createWorker(store, [pedido]).run(stop.signal);
+await createWorker(store, [order]).run(stop.signal);
 db.close();
 ```
 
-Quatro regras para quem escreve um workflow:
+Importing from `'perstet'` works in files inside this folder, such as the ones in `examples/`, once the project is built.
 
-- **Todo efeito fica dentro de um passo.** O código fora dos passos roda de novo a cada retomada, então relógio, sorteio,
-  rede e disco também ficam dentro.
-- **Os passos são sequenciais,** cada um com uma chave única, e o retorno precisa caber em JSON.
-- **Falha esperada é retornada, e não lançada.** Um erro lançado encerra a rodada, mesmo com `try/catch`, e o worker tenta de
-  novo mais tarde. Para um erro que repetir não resolve, lance `PermanentError`.
-- **Cada recurso abre e fecha dentro do mesmo passo.** Quando o workflow para em uma espera, nenhum `catch` ou `finally` dele
-  roda. Um arquivo ou uma conexão aberta fora do passo ficaria aberta.
+There are four rules for writing a workflow:
 
-### Esperas
+- **Every effect goes inside a step.** Code outside the steps runs again each time the workflow resumes, so clocks, random
+  numbers, network and disk access belong inside too.
+- **Steps run one at a time,** each with a unique key, and whatever they return must fit in JSON.
+- **Return expected failures instead of throwing them.** A thrown error ends the attempt, even inside a `try/catch`, and the
+  worker tries again later. For an error that retrying cannot fix, throw `PermanentError`.
+- **Open and close each resource within the same step.** When a workflow stops at a wait, none of its `catch` or `finally`
+  blocks run. A file or connection opened outside the step would stay open.
 
-Um workflow pode esperar um tempo ou uma resposta de fora, por segundos ou por meses:
+### Waiting
+
+A workflow can wait for some time to pass or for an answer from outside, for seconds or for months:
 
 ```ts
-const pedido = workflow('pedido', async ({ step, sleep, waitForSignal }, { item }: PedidoInput) => {
-  await step('pedir-aprovacao', () => mensagens.pedirAprovacao(item));
+const order = workflow('order', async ({ step, sleep, waitForSignal }, { item }: OrderInput) => {
+  await step('request-approval', () => messages.requestApproval(item));
 
-  const aprovacao = await waitForSignal<{ por: string }>('aprovacao', { timeoutMs: 3 * 24 * 60 * 60 * 1000 });
-  if (!aprovacao.received) return 'cancelado'; // O prazo acabou sem resposta.
+  const approval = await waitForSignal<{ by: string }>('approval', { timeoutMs: 3 * 24 * 60 * 60 * 1000 });
+  if (!approval.received) return 'cancelled'; // Time ran out with no answer.
 
-  await sleep('separacao', 60 * 60 * 1000);
-  await step('enviar', () => entregas.agendar(item, aprovacao.value.por));
-  return 'enviado';
+  await sleep('packing', 60 * 60 * 1000);
+  await step('ship', () => shipping.schedule(item, approval.value.by));
+  return 'shipped';
 });
 
-// Em outro processo, quando a resposta chegar:
-sendSignal(store, 'pedido-1042', 'aprovacao', { por: 'Ana' });
+// In another process, when the answer arrives:
+sendSignal(store, 'order-1042', 'approval', { by: 'Ana' });
 ```
 
-- **Quem espera fica só no banco.** Não ocupa worker, não gasta tentativa e não depende de nenhum processo ligado.
-- **A hora de acordar é gravada uma vez.** Ela não recomeça depois de uma queda nem muda se o código mudar.
-- **O sinal pode chegar antes da espera.** Ele fica guardado e é entregue quando o workflow chegar lá.
-- **Vale o primeiro sinal de cada chave.** Enviar de novo é seguro: `sendSignal` devolve `'duplicate'` e não muda nada.
-- **Depois do prazo ou do fim da execução,** `sendSignal` lança `SignalTooLateError` e não grava nada.
-- **Para avisar outra execução, chame `sendSignal` dentro de um passo,** como qualquer outro efeito.
-- **As esperas seguem as regras dos passos:** uma por vez, sempre com `await`, e com uma chave que nenhum passo ou outra espera
-  da execução use.
-- **O valor do sinal vem de fora.** O motor garante que é JSON, mas não que tem o formato esperado. Confira antes de usar.
+- **A waiting execution exists only in the database.** It takes up no worker, uses up no attempts and does not depend on any
+  process being alive.
+- **The wake-up time is recorded once.** It does not start over after a crash, and it does not change if the code does.
+- **A signal can arrive before the wait.** It is stored and delivered when the workflow gets there.
+- **The first signal for each key wins.** Sending it again is safe: `sendSignal` returns `'duplicate'` and changes nothing.
+- **After the timeout or the end of the execution,** `sendSignal` throws `SignalTooLateError` and records nothing.
+- **To signal another execution, call `sendSignal` inside a step,** like any other effect.
+- **Waits follow the same rules as steps:** one at a time, always with `await`, and with a key that no other step or wait in
+  the execution uses.
+- **The signal's value comes from outside.** The engine guarantees that it is JSON, but not that it has the shape you expect.
+  Check it before using it.
 
-### Versões
+### Versions
 
-Uma execução termina na versão do código em que nasceu. Para mudar os passos de um workflow com execuções em andamento,
-declare uma versão nova e mantenha a antiga no worker:
+An execution finishes on the version of the code it started on. To change the steps of a workflow that has executions in
+progress, declare a new version and keep the old one registered in the worker:
 
 ```ts
-// O código que já estava no ar. Sem versão declarada, vale a 1.
-const pedidoV1 = workflow('pedido', async ({ step }, { item }: PedidoInput) => {
-  await step('reservar', () => estoque.reservar(item));
-  await step('enviar', () => entregas.agendar(item));
+// The code that was already running. With no version declared, it is version 1.
+const orderV1 = workflow('order', async ({ step }, { item }: OrderInput) => {
+  await step('reserve', () => inventory.reserve(item));
+  await step('ship', () => shipping.schedule(item));
 });
 
-const pedido = workflow(
-  'pedido',
-  async ({ step }, { item }: PedidoInput) => {
-    await step('conferir', () => estoque.conferir(item));
-    await step('reservar', () => estoque.reservar(item));
-    await step('enviar', () => entregas.agendar(item));
+const order = workflow(
+  'order',
+  async ({ step }, { item }: OrderInput) => {
+    await step('check', () => inventory.check(item));
+    await step('reserve', () => inventory.reserve(item));
+    await step('ship', () => shipping.schedule(item));
   },
   { version: 2 },
 );
 
-createWorker(store, [pedido, pedidoV1]);
+createWorker(store, [order, orderV1]);
 ```
 
-| Mudança | Versão nova? |
+| Change | New version? |
 |---|---|
-| Acrescentar, remover, renomear, trocar de lugar ou trocar o tipo de um passo ou de uma espera | Sim |
-| Mudar uma condição que decide quais passos rodam | Sim |
-| Mudar o formato da entrada ou do que um passo devolve | Sim. Quem está no meio do caminho tem o formato antigo gravado |
-| Corrigir o que um passo faz por dentro, com o mesmo formato de resultado | Não |
-| Mudar a duração de uma espera | Não. Quem já está esperando mantém a hora gravada |
+| Adding, removing, renaming or reordering a step or a wait, or turning one into the other | Yes |
+| Changing a condition that decides which steps run | Yes |
+| Changing the shape of the input or of what a step returns | Yes. Executions in progress have the old shape recorded |
+| Fixing what a step does internally, with the same result shape | No |
+| Changing how long a wait lasts | No. Executions already waiting keep the recorded time |
 
-- **Para consertar uma execução em `DEAD_LETTER`, corrija o passo na versão em que ela nasceu** e use `replay`. Uma versão nova
-  não a alcança.
-- **Atualize primeiro os workers, com as duas versões, e depois quem cria execuções.** Na ordem contrária nada se perde: as
-  execuções novas esperam na fila.
-- **Um worker nunca pega uma versão que não registrou.** Ela fica na fila, sem gastar tentativas, até aparecer um que a
-  conheça.
-- **Apague a versão antiga quando `inspect` não mostrar mais nada dela** na fila, em andamento, à espera ou em `DEAD_LETTER`.
-- **O motor não percebe todo esquecimento.** Se a sequência de passos muda e a versão não, a execução vai para `DEAD_LETTER`. Se
-  muda só o formato de um resultado, ele não tem como saber.
+- **To repair an execution in `DEAD_LETTER`, fix the step in the version it started on** and use `replay`. A new version does
+  not reach it.
+- **Update the workers first, with both versions, and then whatever creates executions.** Nothing is lost in the opposite
+  order: the new executions wait in the queue.
+- **A worker never picks up a version it has not registered.** Those executions stay in the queue, using up no attempts, until
+  a worker that knows the version shows up.
+- **Delete the old version once `inspect` shows none of its executions** queued, running, waiting or in `DEAD_LETTER`.
+- **The engine does not catch every oversight.** If the sequence of steps changes and the version does not, the execution goes
+  to `DEAD_LETTER`. If only the shape of a result changes, the engine has no way to know.
 
 ## CLI
 
-| Comando | O que faz |
+| Command | What it does |
 |---|---|
-| `npm run cli -- inspect <banco>` | Lista as execuções, o que falta para cada uma andar e um resumo por versão |
-| `npm run cli -- inspect <banco> <execução>` | Mostra a linha do tempo de uma execução |
-| `npm run cli -- dlq <banco>` | Lista as execuções em `DEAD_LETTER` e o motivo |
-| `npm run cli -- replay <banco> <execução>` | Devolve à fila uma execução em `DEAD_LETTER` |
-| `npm run cli -- signal <banco> <execução> <chave> [json]` | Envia um sinal, com ou sem valor, para uma execução |
-| `npm run cli -- help` | Mostra a ajuda |
+| `npm run cli -- inspect <database>` | Lists the executions, what each one needs to move forward, and a summary per version |
+| `npm run cli -- inspect <database> <execution>` | Shows the timeline of one execution |
+| `npm run cli -- dlq <database>` | Lists the executions in `DEAD_LETTER` and why they are there |
+| `npm run cli -- replay <database> <execution>` | Puts an execution in `DEAD_LETTER` back in the queue |
+| `npm run cli -- signal <database> <execution> <key> [json]` | Sends a signal to an execution, with or without a value |
+| `npm run cli -- help` | Shows the help |
 
-`inspect` e `dlq` abrem o banco só para leitura e podem ser usados com os workers rodando. Textos longos aparecem cortados.
-Ao inspecionar uma execução, `--full` mostra tudo, inclusive a pilha dos erros, que pode expor caminhos da sua máquina.
+`inspect` and `dlq` open the database read-only and can be used while workers are running. Long texts are cut short. When
+inspecting one execution, `--full` shows everything, including error stacks, which may reveal paths on your machine.
 
-No PowerShell, escreva o `--` entre aspas quando usar `--full`. Sem elas, o PowerShell descarta o `--`, e a opção não chega
-à CLI:
+In PowerShell, put quotes around the `--` when you use `--full`. Without them, PowerShell drops the `--`, and the option never
+reaches the CLI:
 
 ```sh
 npm run cli '--' inspect examples/simples.db pedido-2 --full
 ```
 
-`inspect` avisa quando há execuções prontas há 1 minuto ou mais e nenhuma da mesma versão está em andamento:
+`inspect` warns you when executions have been ready for 1 minute or more and none of the same version is running:
 
 ```text
 WORKFLOW  VERSÃO  NA FILA  EM ANDAMENTO  À ESPERA  DEAD_LETTER  COMPLETED  NA FILA DESDE (UTC)
 pedido    1       1        0             0         0            0          2026-12-25 20:17:06.091
 pedido    2       0        0             1         0            0          -
 
+2 execuções: 2 PENDING.
+
 Atenção: há execuções prontas há 1 minuto ou mais, e nenhuma da mesma versão está em andamento.
   pedido, versão 1: 1 na fila, a mais antiga desde 2026-12-25 20:17:06.091
 Um worker livre pegaria cada uma em cerca de 1 segundo. Confira se há algum rodando e se ele registra essas versões.
 ```
 
-O aviso é um indício, porque o banco não sabe quais workers estão no ar. Eles também podem estar ocupados com outras
-execuções.
+The columns count the executions of each version that are queued, running, waiting, dead-lettered and completed. The warning
+says that one execution of version 1 is stuck in the queue, and asks you to check that a worker is running and registers that
+version. The list of executions, which comes first, was left out.
 
-`replay` só aceita uma execução em `DEAD_LETTER`. Uma execução concluída, na fila ou em andamento é recusada, sem mudar nada.
+It is a hint, because the database does not know which workers are up. They may also be busy with other executions.
 
-O valor de `signal` é um JSON entre aspas simples:
+`replay` only accepts an execution in `DEAD_LETTER`. One that is completed, queued or running is refused, and nothing changes.
+
+The value of a `signal` is JSON in single quotes:
 
 ```sh
-npm run cli -- signal loja.db pedido-1042 aprovacao '{"por":"Ana"}'
+npm run cli -- signal shop.db order-1042 approval '{"by":"Ana"}'
 ```
 
-O Windows PowerShell 5.1 descarta as aspas de dentro. Nele, escreva `'{\"por\":\"Ana\"}'`. No PowerShell 7, o comando acima
-funciona como está. Um sinal repetido ou atrasado não é gravado, e o comando avisa e sai com o código 1.
+Windows PowerShell 5.1 drops the inner quotes. There, write `'{\"by\":\"Ana\"}'`. In PowerShell 7, the command above works as
+is. A repeated or late signal is not recorded, and the command says so and exits with code 1.
 
-O código de saída é 0 quando o comando dá certo, 1 quando o pedido falha e 2 quando o comando está escrito errado.
+The exit code is 0 when the command succeeds, 1 when the request fails and 2 when the command is written incorrectly.
 
-## Garantias
+## Guarantees
 
-| Situação | O que acontece |
+| Situation | What happens |
 |---|---|
-| Passo concluído | Nunca roda de novo. A retomada usa o resultado gravado. |
-| Passo interrompido | Pode rodar de novo, sempre com a mesma chave de idempotência. |
-| Worker morre | O lease vence, por padrão em até 30 s, e outro worker assume. |
-| Worker trava e volta depois de perder o lease | O banco recusa suas gravações. |
-| Falha passageira | Nova tentativa com espera crescente, até 10 seguidas sem concluir um passo nem chegar a uma espera. |
-| Espera por tempo ou sinal | Nunca acaba antes da hora, mesmo com quedas, e não ocupa worker. |
-| Sinal aceito | É entregue à espera da sua chave uma única vez, mesmo que o worker caia ou só volte depois do prazo. |
-| Erro permanente ou tentativas esgotadas | A execução vai para `DEAD_LETTER` e espera um replay manual. |
-| Código mudou, com uma versão nova declarada | Cada execução termina na versão em que nasceu. |
-| Nenhum worker conhece a versão da execução | Ela espera na fila, sem gastar tentativas. |
-| Código mudou a ordem ou o nome dos passos ou das esperas, sem versão nova | A execução vai para `DEAD_LETTER`, sem misturar resultados. |
+| Finished step | Never runs again. The resumed workflow uses the recorded result. |
+| Interrupted step | May run again, always with the same idempotency key. |
+| A worker dies | Its lease expires, within 30 s by default, and another worker takes over. |
+| A worker freezes and comes back after losing its lease | The database rejects its writes. |
+| Temporary failure | It is retried with growing delays, for up to 10 attempts in a row that neither finish a step nor reach a wait. |
+| Waiting for time or for a signal | Never ends early, even with crashes, and takes up no worker. |
+| Accepted signal | It is delivered to the wait with its key exactly once, even if the worker crashes or only comes back after the timeout. |
+| Permanent error, or no attempts left | The execution goes to `DEAD_LETTER` and waits for a manual replay. |
+| The code changed, with a new version declared | Each execution finishes on the version it started on. |
+| No worker knows the execution's version | It waits in the queue, using up no attempts. |
+| The code changed the order or the names of steps or waits, with no new version | The execution goes to `DEAD_LETTER`, without mixing up results. |
 
-## Limites
+## Limits
 
-**O motor não promete execução exatamente uma vez.** Entre o efeito externo e a gravação existe uma janela que nenhum motor
-elimina sozinho. Por isso, o sistema externo precisa reconhecer a chave de idempotência.
+**The engine does not promise exactly-once execution.** Between the external effect and the write that records it, there is a
+window that no engine can close on its own. That is why the external system has to recognize the idempotency key.
 
-O que ainda não foi provado:
+What has not been proven yet:
 
-- **Nada foi rodado no macOS.** O driver traz o binário, mas os testes só rodam no Windows 11, onde o projeto é
-  desenvolvido, e em Linux, no GitHub Actions.
-- **O teste de caos longo só rodou no Windows.** Em Linux rodam os de `npm test`, que também matam processos reais.
-- **Queda de energia não é testada.** O banco usa `synchronous = FULL` para resistir a ela, mas o teste de caos só mata
-  processos.
-- **O teste de caos mostra o que aconteceu em uma rodada.** Ele não prova a ausência de defeitos.
+- **Nothing has been run on macOS.** The driver ships a binary for it, but the tests only run on Windows 11, where the project
+  is developed, and on Linux, in GitHub Actions.
+- **The long chaos test has only run on Windows.** On Linux, the tests in `npm test` run, and they also kill real processes.
+- **Power loss is not tested.** The database uses `synchronous = FULL` to withstand it, but the chaos test only kills
+  processes.
+- **The chaos test shows what happened in one run.** It does not prove that there are no defects.
 
-O que faz parte do desenho:
+What is part of the design:
 
-- **Cada worker roda uma execução por vez,** e cada execução tem um só dono por vez. Mais paralelismo exige mais workers.
-- **Declarar a versão é responsabilidade de quem escreve o workflow,** e o código antigo precisa ficar no projeto enquanto
-  houver execuções dele.
-- **Ao atualizar a própria biblioteca, pare antes os workers da anterior.** Se um deles ficar rodando, ele termina o que tem em
-  mãos, não pega mais nada e repete um erro a cada segundo até alguém o parar.
-- **Uma espera pode acabar um pouco depois da hora.** Um worker ocioso consulta a fila a cada segundo, por padrão, e um
-  ocupado termina antes o que está fazendo. A hora é a do relógio do sistema, então adiantá-lo encurta a espera.
-- **Quem grava no banco pode enviar sinais.** Não há autenticação.
-- **Tudo roda em uma máquina.** O SQLite aceita uma gravação por vez e não funciona em disco de rede neste modo.
-- **O histórico só cresce.** Não há limpeza nem compactação.
-- **Entradas, resultados e mensagens de erro ficam no banco como foram gravados.** Não ponha segredos neles.
+- **Each worker runs one execution at a time,** and each execution has one owner at a time. More parallelism takes more
+  workers.
+- **Declaring versions is up to whoever writes the workflow,** and the old code has to stay in the project while it still has
+  executions.
+- **When you update the library itself, stop the workers of the previous one first.** If one keeps running, it finishes what
+  it has in hand, picks up nothing else and repeats an error every second until someone stops it.
+- **A wait may end a little late.** By default, an idle worker checks the queue every second, and a busy one finishes what it
+  is doing first. Time comes from the system clock, so setting it forward shortens the wait.
+- **Anyone who can write to the database can send signals.** There is no authentication.
+- **Everything runs on one machine.** SQLite accepts one write at a time and does not work on a network drive in this mode.
+- **The history only grows.** There is no cleanup or compaction.
+- **Inputs, results and error messages are stored in the database as they are.** Don't put secrets in them.
 
-## Arquitetura
+## Performance
 
-| Parte | Responsabilidade |
+Writing to disk is the limit. A step makes two writes, and each one returns only after it reaches the disk. Measured on **a
+single machine**, with Windows, Node.js 22.14 and 12 logical cores:
+
+| | 1 worker | 8 workers |
+|---|---|---|
+| Empty steps: only the cost of the engine | 576 steps/s (498 to 604) | 595 steps/s (530 to 656) |
+| Steps that wait 20 ms | 45.0 steps/s (43.8 to 45.0) | 315 steps/s (313 to 323) |
+
+Each value is the median of five repetitions, with the lowest and the highest in parentheses.
+
+- **The engine adds 1.12 ms to an empty step,** at the median with 1 worker. One step in a hundred takes more than 3.57 ms.
+- **With empty steps, more workers don't help.** The difference in the table is within the variation. With steps that wait, 8
+  workers did 7 times the work of one.
+- **The numbers depend on the disk.** On the same machine, in four runs where the report flagged the disk as unstable,
+  1 worker with empty steps did 141 to 458 steps/s.
+
+`npm run bench` measures yours. The method, every run and what the measurement does not prove are in
+[docs/benchmark.md](docs/benchmark.md), in Portuguese.
+
+## Architecture
+
+| Part | Responsibility |
 |---|---|
-| `src/core/` | Workflows, passos e replay. Não conhece banco, fila nem CLI. |
-| `src/worker/` | Fila, lease, novas tentativas e dead-letter. Só depende do núcleo. |
-| `src/store/` | SQLite: gravação e consulta. É o único lugar que conhece o driver. |
-| `src/cli/` | Formata as consultas. Chega ao banco por `src/store/`. |
+| `src/core/` | Workflows, steps and replay. Knows nothing about the database, the queue or the CLI. |
+| `src/worker/` | Queue, leases, retries and dead-letter. Depends only on the core. |
+| `src/store/` | SQLite: writing and querying. The only place that knows the driver. |
+| `src/cli/` | Formats the queries. Reaches the database through `src/store/`. |
 
-A única dependência de produção é o `better-sqlite3`. As decisões, com as alternativas descartadas, estão nos ADRs:
+The only production dependency is `better-sqlite3`. The decisions, along with the alternatives that were rejected, are in the
+architecture decision records, in Portuguese:
 
-- [0001: SQLite local com log de eventos append-only](docs/adr/0001-sqlite-append-only-event-log.md)
-- [0002: Modelo de replay determinístico](docs/adr/0002-deterministic-replay-model.md)
-- [0003: Workers com lease, retry e dead-letter](docs/adr/0003-lease-based-worker-and-retries.md)
-- [0004: Contrato de execução dos passos](docs/adr/0004-step-execution-contract.md)
-- [0005: Política de lease, retry e dead-letter](docs/adr/0005-worker-lease-and-retry-policy.md)
-- [0006: Testes de queda e de caos com processos reais](docs/adr/0006-crash-and-chaos-testing.md)
-- [0007: CLI, leitura sem alterar o banco e build](docs/adr/0007-cli-read-only-access-and-build.md)
-- [0008: Espera durável por tempo e por sinal](docs/adr/0008-durable-waits.md)
-- [0009: Versionamento de workflows](docs/adr/0009-workflow-versioning.md)
+- [0001: Local SQLite with an append-only event log](docs/adr/0001-sqlite-append-only-event-log.md)
+- [0002: Deterministic replay model](docs/adr/0002-deterministic-replay-model.md)
+- [0003: Workers with leases, retries and dead-letter](docs/adr/0003-lease-based-worker-and-retries.md)
+- [0004: Step execution contract](docs/adr/0004-step-execution-contract.md)
+- [0005: Lease, retry and dead-letter policy](docs/adr/0005-worker-lease-and-retry-policy.md)
+- [0006: Crash and chaos tests with real processes](docs/adr/0006-crash-and-chaos-testing.md)
+- [0007: CLI, reading without changing the database, and build](docs/adr/0007-cli-read-only-access-and-build.md)
+- [0008: Durable waits for time and signals](docs/adr/0008-durable-waits.md)
+- [0009: Workflow versioning](docs/adr/0009-workflow-versioning.md)
 
-## Teste de caos
+## Chaos test
 
-`npm run test:chaos` roda cinco workers em processos próprios, mata um deles a todo momento e trava outros por mais tempo
-que o lease. Cada pedido também passa por duas esperas, e o teste envia sinais antes, durante e depois da hora. No meio do
-caminho, o código é atualizado: parte dos workers passa a conhecer a versão nova, e parte continua só com a antiga. No fim, o
-teste confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma rodada real de 60 s, com a
-semente 2026 e lease de 600 ms:
+`npm run test:chaos` runs five workers in their own processes, kills one of them every few moments and freezes others for
+longer than the lease. Every order also goes through two waits, and the test sends signals before, during and after the right
+time. Halfway through, the code is updated: some workers learn the new version, and some only know the old one. At the end, the
+test compares the history in the database with an external record of the effects.
 
-```text
-  Execuções concluídas                            1234 de 1234
-  Passos concluídos                               3702
-  Efeitos disparados                              3900
-  Passos com efeito repetido                      189
-  Workers mortos com SIGKILL                      132
-  Leases vencidos (quedas e travamentos)          240
-  Workers vivos barrados por perder o lease       110
-  Falhas provocadas nos passos                    98
-  Efeitos atrasados de quem perdeu o lease        0
-  Execuções suspensas em uma espera               2066
-  Esperas interrompidas por queda ou travamento   115
-  Execuções acordadas por um sinal                392
-  Sinais que chegaram antes da espera             311
-  Esperas encerradas pelo prazo                   377
-  Sinais repetidos, descartados                   287
-  Sinais recusados por atraso                     174
-  Execuções concluídas na versão nova             407
-  Deixadas na fila por quem não conhece a versão  828
-  Passaram por workers de versões diferentes      568
-  Avisos de banco ocupado                         0
-  Tempo para esvaziar a fila no fim               1.6 s
+These are some of the counts from a real 60 s run, with seed 2026 and a 600 ms lease:
 
-Garantias
-  ok      Passo concluído nunca roda de novo
-  ok      Passo repetido usa sempre a mesma chave de idempotência
-  ok      Efeitos e histórico contam a mesma história
-  ok      Histórico sem lacunas
-  ok      Token de lease sempre cresce
-  ok      Nenhuma tentativa sobreposta
-  ok      Nenhuma espera termina antes da hora
-  ok      Todo sinal aceito chega ao workflow
-  ok      Nenhuma espera ou sinal é consumido duas vezes
-  ok      Nenhum worker pega uma versão que não conhece
-  ok      Toda execução roda só na versão em que nasceu
-  ok      Toda execução termina com o resultado certo
-  ok      Banco íntegro (integrity_check)
-  ok      Nenhuma falha além das provocadas
+| What happened | Count |
+|---|---|
+| Executions completed | 1234 of 1234 |
+| Steps completed | 3702 |
+| Steps whose effect was repeated | 189 |
+| Workers killed with `SIGKILL` | 132 |
+| Leases expired, by crash or freeze | 240 |
+| Live workers blocked after losing their lease | 110 |
+| Waits interrupted by a crash or freeze | 115 |
+| Executions completed on the new version | 407 |
+| Executions that went through workers with different versions | 568 |
 
-Resultado: aprovado
-```
+In that run, the test found no violation of the rules it checks. Among them: a finished step never runs again, a repeated step
+always uses the same idempotency key, no two attempts overlap, no wait ends early, every accepted signal reaches its workflow
+exactly once, and every execution finishes on the version it started on, with the right result.
 
-Os argumentos são opcionais: `npm run test:chaos 2026 60` repete os mesmos sorteios por 60 segundos. A ordem entre os
-processos muda a cada vez, então os números também mudam.
+The report is printed in Portuguese and ends with `Resultado: aprovado` when the run passes. The
+[Portuguese README](README.pt-BR.md#teste-de-caos) shows most of it.
 
-## Desenvolvimento
+The arguments are optional: `npm run test:chaos 2026 60` repeats the same random choices for 60 seconds. The order in which the
+processes run changes every time, so the numbers do too.
+
+## Development
 
 ```sh
 npm test
@@ -390,9 +442,9 @@ npm run typecheck
 npm run test:chaos
 ```
 
-`npm test` inclui testes que matam um processo em 15 pontos exatos, inclusive no meio de uma transação.
-O GitHub Actions roda os testes e a checagem de tipos em Linux a cada Pull Request.
+`npm test` includes tests that kill a process at 15 exact points, including the middle of a transaction. GitHub Actions runs
+the tests and the type check on Linux for every pull request.
 
-## Licença
+## License
 
 [MIT](LICENSE)

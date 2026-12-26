@@ -15,7 +15,7 @@ export interface MeasuredWindow {
 
 /**
  * Deixa no banco as execuções concluídas e as da fila que `template` pede. O motor cria uma de cada, de verdade, e as
- * outras são cópias com outro ID: rodar 30 mil pelo motor levaria quase meio minuto.
+ * outras são cópias com outro ID: rodar 30 mil pelo motor levaria mais de dois minutos.
  */
 export async function seed(db: SqliteDatabase, { history, queue }: Template): Promise<void> {
   const store = createSqliteStore(db);
