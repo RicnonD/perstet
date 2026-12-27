@@ -12,7 +12,7 @@ processo e retomam de onde pararam, sem reexecutar passos já concluídos.
 - `npm run typecheck`: checa os tipos com `tsc --noEmit`.
 - `npm run build`: compila a biblioteca, a CLI e os exemplos em `dist/`.
 - `npm run example:simples`, `example:queda`, `example:espera` e `example:versoes`: compilam e rodam os exemplos.
-- `npm run cli -- help`: CLI (`inspect`, `dlq`, `replay`, `signal`). Não use `npx perstet` (ADR 0007).
+- `npm run cli -- help`: CLI (`inspect`, `dlq`, `replay`, `signal`, `purge`). Não use `npx perstet` (ADR 0007).
 
 ## Mapa do código
 
@@ -21,7 +21,8 @@ processo e retomam de onde pararam, sem reexecutar passos já concluídos.
 - `src/store/`: abertura do SQLite, schema e implementação de `ExecutionStore`; único lugar que conhece o driver.
 - `src/worker/`: polling, lease, retry e dead-letter (Fase 3).
 - `src/index.ts`: ponto de entrada público. Exportar um nome novo é uma decisão.
-- `src/cli/`: formata as consultas e chega ao banco só por `src/store/`. `inspect` e `dlq` nunca alteram o banco.
+- `src/cli/`: formata as consultas e chega ao banco só por `src/store/`. `inspect`, `dlq` e `purge` sem `--confirm` nunca
+  alteram o banco. Só `purgeHistory()`, de `src/core/`, apaga histórico (ADR 0010).
 - `examples/`: exemplos executáveis, que importam de `'perstet'`.
 - `README.md` (inglês) e `README.pt-BR.md`: têm o mesmo conteúdo e mudam juntos.
 - `docs/adr/`: decisões arquiteturais. Leia os ADRs antes de mexer em armazenamento, replay ou concorrência.
