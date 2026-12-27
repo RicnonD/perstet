@@ -113,7 +113,7 @@ O Perstet faz uma parte pequena do que as ferramentas conhecidas fazem.
 | [BullMQ](https://docs.bullmq.io/), uma fila | Redis, ou [PostgreSQL](https://docs.bullmq.io/guide/postgresql) | São muitas tarefas curtas e independentes. Para uma tarefa não recomeçar do zero, é o seu código que [guarda em que passo parou](https://docs.bullmq.io/patterns/process-step-jobs) |
 
 Não use o Perstet se você precisa de mais de uma máquina, de passos em paralelo no mesmo workflow, de um painel ou de um
-produto com suporte. Ele é um projeto pessoal, na versão 0.0.0. Os [limites](#limites) estão mais abaixo.
+produto com suporte. Ele é um projeto pessoal, na versão 0.1.0. Os [limites](#limites) estão mais abaixo.
 
 As informações sobre as outras ferramentas foram conferidas na documentação oficial de cada uma em dezembro de 2026.
 
