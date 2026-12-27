@@ -24,7 +24,7 @@ If the process dies after `charge` is recorded, the next worker goes straight to
 `charge`, that step runs again with the same idempotency key, so the payment provider can recognize the repeat.
 
 > **Before you start.** The project is written in Portuguese: code comments, example code, CLI output, error messages and
-> design documents. This page explains the output it shows. Perstet is a personal project at version 0.0.0 and is not
+> design documents. This page explains the output it shows. Perstet is a personal project at version 0.1.0 and is not
 > published on npm, so you run it from a copy of this repository.
 
 ## The problem

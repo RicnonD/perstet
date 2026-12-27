@@ -1,6 +1,6 @@
 {
   "name": "perstet",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Durable execution for TypeScript on SQLite: workflows survive process crashes and resume where they stopped, 100% local.",
   "license": "MIT",
