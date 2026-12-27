@@ -3,11 +3,12 @@ import type {
   AcquiredEntry,
   EffectEntry,
   Evidence,
+  InsistenceEntry,
   JournalEntry,
+  ProcessExit,
   StoredEvent,
   StoredExecution,
   StoredSignal,
-  WorkerExit,
 } from './evidence.js';
 import { expectedOutput, type PedidoInput, SIGNAL_KEY, SLEEP_KEY, STEPS, versionOf } from './pedido.js';
 
@@ -25,6 +26,9 @@ export const RULES = {
   'known-version': 'Nenhum worker pega uma versão que não conhece',
   'own-version': 'Toda execução roda só na versão em que nasceu',
   'final-result': 'Toda execução termina com o resultado certo',
+  'purge-on-time': 'Limpeza só alcança quem terminou há mais tempo que o prazo',
+  'purge-whole': 'Limpeza apaga o histórico inteiro ou nada',
+  'never-runs-again': 'Execução terminada ou limpa não roda de novo, e o ID continua ocupado',
   integrity: 'Banco íntegro (integrity_check)',
   'unexpected-failure': 'Nenhuma falha além das provocadas',
 } as const;
@@ -70,6 +74,14 @@ export interface Stats {
   readonly passedOver: number;
   /** Execuções que passaram por workers com conjuntos diferentes de versões, como acontece em uma atualização. */
   readonly handedOver: number;
+  /** Execuções que terminaram o teste com o histórico apagado. */
+  readonly purged: number;
+  /** Execuções concluídas que terminaram o teste com o histórico no banco. */
+  readonly kept: number;
+  /** Limpezas que se mataram no meio de uma transação. */
+  readonly interruptedPurges: number;
+  /** Chamadas feitas a uma execução que já constava como limpa. */
+  readonly purgedInsistences: number;
 }
 
 export interface Verdict {
@@ -83,17 +95,18 @@ export const INJECTED_ERROR = 'InjectedError';
 const LEASE_EXPIRED = 'LeaseExpiredError';
 
 /**
- * Confronta o log de efeitos com o histórico do banco.
+ * Confronta o log de efeitos com o histórico do banco. O que uma limpeza apagou volta do log dela, para que uma execução
+ * limpa passe pelas mesmas regras que as outras.
  *
  * A comparação usa posições do histórico e tokens, e não horários, porque dois processos podem gravar no mesmo
  * milissegundo. Dados ausentes também são violação: um log vazio não prova nada.
  */
-export function verify({ inputs, executions, signals, journal, exits, corruption }: Evidence): Verdict {
+export function verify({ inputs, executions: stored, signals, journal, exits, corruption }: Evidence): Verdict {
   const violations: Violation[] = corruption.map((message) => ({ rule: 'integrity', message }));
   const effects = journal.filter((entry) => entry.type === 'effect');
 
   const inputsById = new Map(inputs.map((input) => [input.id, input]));
-  const storedIds = new Set(executions.map((execution) => execution.id));
+  const storedIds = new Set(stored.map((execution) => execution.id));
   for (const { id } of inputs) {
     if (!storedIds.has(id)) violations.push({ rule: 'final-result', executionId: id, message: 'não existe no banco' });
   }
@@ -106,26 +119,37 @@ export function verify({ inputs, executions, signals, journal, exits, corruption
     journal.filter((entry) => 'executionId' in entry),
     (entry) => entry.executionId,
   );
+  for (const [executionId, entries] of journalById) {
+    if (storedIds.has(executionId) || !entries.some(({ type }) => type === 'erasing')) continue;
+    violations.push({ rule: 'purge-whole', executionId, message: 'a linha da execução sumiu junto com o histórico' });
+  }
+
   const signalsById = groupBy(signals, ({ executionId }) => executionId);
   const waits: WaitStats[] = [];
-  for (const execution of executions) {
-    const report = (rule: Rule, message: string) => violations.push({ rule, executionId: execution.id, message });
-    const input = inputsById.get(execution.id);
-    const entries = journalById.get(execution.id) ?? [];
+  const executions: StoredExecution[] = [];
+  for (const row of stored) {
+    const report = (rule: Rule, message: string) => violations.push({ rule, executionId: row.id, message });
+    const input = inputsById.get(row.id);
+    const entries = journalById.get(row.id) ?? [];
+    const history = restoreHistory(row, signalsById.get(row.id) ?? [], entries, report);
+    const execution = { ...row, events: history.events };
+    executions.push(execution);
     if (input === undefined) report('final-result', 'ninguém pediu esta execução');
     else {
       verifyResult(execution, input, entries, report);
-      waits.push(...verifyWaits(execution, input, entries, signalsById.get(execution.id) ?? [], report));
+      waits.push(...verifyWaits(execution, input, entries, history.signals, report));
       verifyVersions(execution, versionOf(input), entries, report);
+      verifyInsistences(input, entries, report);
     }
     verifyHistory(execution, entries, report);
+    verifyPurge(execution, entries, report);
   }
 
   const effectsByStep = groupBy(effects, ({ executionId, stepKey }) => JSON.stringify([executionId, stepKey]));
   verifyKeys(effectsByStep, violations);
   verifyWarnings(journal, violations);
   for (const exit of exits.filter((candidate) => !isExpectedExit(candidate))) {
-    const message = `o worker ${exit.worker} saiu com código ${exit.code} e sinal ${exit.signal}. ${exit.stderr}`.trim();
+    const message = `o processo "${exit.name}" saiu com código ${exit.code} e sinal ${exit.signal}. ${exit.stderr}`.trim();
     violations.push({ rule: 'unexpected-failure', message });
   }
 
@@ -157,16 +181,133 @@ export function verify({ inputs, executions, signals, journal, exits, corruption
       handedOver: count([...groupBy(acquisitions, ({ executionId }) => executionId).values()], (sameExecution) =>
         sameExecution.some(({ versions }) => !isDeepStrictEqual(versions, sameExecution[0]?.versions)),
       ),
+      purged: count(executions, ({ purgedAt }) => purgedAt !== null),
+      kept: count(executions, ({ status, purgedAt }) => status === 'COMPLETED' && purgedAt === null),
+      interruptedPurges: count(exits, ({ crashed }) => crashed),
+      purgedInsistences: count(journal, (entry) => entry.type === 'insistence' && entry.purgedBefore),
     },
   };
 }
 
-/** Um worker nunca termina sozinho: a única saída normal é o `SIGKILL` enviado pelo teste. */
-export function isExpectedExit({ killed, signal }: WorkerExit): boolean {
-  return killed && signal === 'SIGKILL';
+/**
+ * Nenhum processo termina sozinho. A única saída normal é o `SIGKILL`, enviado pelo teste ou por ele mesmo, depois de
+ * anotar a queda. Quem se mata no Windows sai com o código 1.
+ */
+export function isExpectedExit({ killed, crashed, code, signal }: ProcessExit): boolean {
+  return ((killed || crashed) && signal === 'SIGKILL') || (crashed && code === 1);
 }
 
 type Report = (rule: Rule, message: string) => void;
+
+interface History {
+  readonly events: readonly StoredEvent[];
+  readonly signals: readonly StoredSignal[];
+}
+
+/**
+ * Refaz o histórico com o que está no banco e com o que as limpezas anotaram antes de apagar. Se uma delas morreu antes do
+ * commit, a mesma linha aparece também no banco ou no log de outra, e as cópias precisam ser iguais.
+ */
+function restoreHistory(
+  { id, purgedAt, events: storedEvents }: StoredExecution,
+  storedSignals: readonly StoredSignal[],
+  journal: readonly JournalEntry[],
+  report: Report,
+): History {
+  const events = new Map(storedEvents.map((event) => [event.seq, event]));
+  const signals = new Map(storedSignals.map((signal) => [signal.key, signal]));
+  const restore = <K, T>(rows: Map<K, T>, key: K, row: T) => {
+    const copy = rows.get(key);
+    if (copy === undefined) rows.set(key, row);
+    else if (!isDeepStrictEqual(copy, row)) {
+      report('purge-whole', `há duas versões da mesma linha: ${JSON.stringify(copy)} e ${JSON.stringify(row)}`);
+    }
+  };
+
+  const rowsBy = new Map<number, Set<string | number>>();
+  for (const entry of journal) {
+    if (entry.type !== 'erasing') continue;
+    if ('event' in entry) restore(events, entry.event.seq, entry.event);
+    else restore(signals, entry.signal.key, { executionId: id, ...entry.signal });
+    const rows = rowsBy.get(entry.purger) ?? new Set();
+    rowsBy.set(entry.purger, rows.add('event' in entry ? entry.event.seq : entry.signal.key));
+  }
+
+  const left = storedEvents.length + storedSignals.length;
+  const total = events.size + signals.size;
+  if (purgedAt === null) {
+    if (total > left) report('purge-whole', `${total - left} linhas sumiram, mas a execução não está marcada como limpa`);
+  } else {
+    if (left > 0) {
+      report('purge-whole', `sobraram ${storedEvents.length} eventos e ${storedSignals.length} sinais depois da limpeza`);
+    }
+    // Uma só transação apaga tudo, então quem a confirmou anotou todas as linhas.
+    if (![...rowsBy.values()].some((rows) => rows.size === total)) {
+      report('purge-whole', 'nenhuma limpeza anotou sozinha o histórico inteiro');
+    }
+  }
+  return { events: [...events.values()].sort((a, b) => a.seq - b.seq), signals: [...signals.values()] };
+}
+
+/** Confere quem as limpezas alcançaram, inclusive as que morreram antes do commit, e se algo foi gravado depois delas. */
+function verifyPurge(
+  { status, purgedAt, events }: StoredExecution,
+  journal: readonly JournalEntry[],
+  report: Report,
+): void {
+  const erasing = journal.filter((entry) => entry.type === 'erasing');
+  if (purgedAt === null && erasing.length === 0) return;
+  if (purgedAt !== null && status !== 'COMPLETED') report('purge-on-time', `foi limpa, mas está com status ${status}`);
+
+  const finishedAt = events.find(({ type }) => type === 'WORKFLOW_COMPLETED')?.createdAt;
+  if (finishedAt === undefined) {
+    report('purge-on-time', 'uma limpeza alcançou uma execução que não terminou');
+  } else {
+    // O prazo é fixado antes de a limpeza marcar ou apagar qualquer coisa. No instante exato dele, a execução ainda fica.
+    const early = erasing.find(({ at, olderThanMs }) => at - finishedAt <= olderThanMs);
+    if (early !== undefined) {
+      const { purger, at, olderThanMs } = early;
+      report('purge-on-time', `a limpeza ${purger} ia apagar ${at - finishedAt} ms depois do fim, com prazo de ${olderThanMs}`);
+    }
+    const olderThanMs = Math.min(...erasing.map((entry) => entry.olderThanMs));
+    if (purgedAt !== null && purgedAt - finishedAt <= olderThanMs) {
+      report('purge-on-time', `foi marcada ${purgedAt - finishedAt} ms depois do fim, com prazo de ${olderThanMs}`);
+    }
+  }
+
+  for (const { seq, type, createdAt } of events) {
+    if (purgedAt !== null && createdAt >= purgedAt) report('never-runs-again', `seq ${seq}: ${type} depois da limpeza`);
+  }
+}
+
+type Answers = Readonly<Record<InsistenceEntry['call'], string>>;
+
+/** O que o motor responde sobre uma execução limpa (ADR 0010). */
+const PURGED_ANSWERS: Answers = {
+  runExecution: 'HistoryPurgedError',
+  startExecution: 'ExecutionAlreadyExistsError',
+  sendSignal: 'SignalTooLateError',
+};
+
+/** Confere o que o motor respondeu a quem insistiu em uma execução terminada. */
+function verifyInsistences(input: PedidoInput, journal: readonly JournalEntry[], report: Report): void {
+  const [signal] = acceptedSignals(journal);
+  const answers: Answers = {
+    runExecution: String(expectedOutput(input, signal?.value)),
+    startExecution: 'ExecutionAlreadyExistsError',
+    sendSignal: signal === undefined ? 'SignalTooLateError' : 'duplicate',
+  };
+  for (const entry of journal) {
+    if (entry.type !== 'insistence') continue;
+    const { call, answer, purgedBefore, purgedAfter, ran } = entry;
+    // Se a limpeza passou durante a chamada, valem as duas respostas.
+    const expected = [...(purgedBefore ? [] : [answers[call]]), ...(purgedAfter ? [PURGED_ANSWERS[call]] : [])];
+    if (!expected.includes(answer)) {
+      report('never-runs-again', `${call} respondeu ${answer}, e deveria ser ${expected.join(' ou ')}`);
+    }
+    if (ran.length > 0) report('never-runs-again', `${call} fez rodar [${ran.join(', ')}]`);
+  }
+}
 
 function verifyResult(
   execution: StoredExecution,
@@ -422,8 +563,12 @@ function verifyHistory(execution: StoredExecution, journal: readonly JournalEntr
       report('effects-match-history', `${name}: não há STEP_STARTED correspondente em seq ${startedSeq}`);
     }
     if (ownerToken < token) report('token-grows', `${name}: a execução constava com o token ${ownerToken}`);
-    if (effect.alreadyCompleted && !isStale(effect, tokenAt.get(completions.get(stepKey) ?? 0))) {
+    const stale = isStale(effect, tokenAt.get(completions.get(stepKey) ?? 0));
+    if (effect.alreadyCompleted && !stale) {
       report('completed-step-reran', `${name}: o passo já estava concluído, e o worker ainda era o dono`);
+    }
+    if (effect.purged && !stale) {
+      report('never-runs-again', `${name}: o histórico já tinha sido apagado, e o worker ainda era o dono`);
     }
     // O prazo visto no efeito só pode ter aumentado depois: vencer antes dele é tomar o lease de um dono vivo.
     const end = attempts.get(token)?.end;
@@ -474,7 +619,7 @@ function verifyWarnings(journal: readonly JournalEntry[], violations: Violation[
 }
 
 /** `StoreBusyError` vem das gravações, e `SQLITE_BUSY`, da consulta à fila. */
-function isBusyWarning(name: string): boolean {
+export function isBusyWarning(name: string): boolean {
   return name === 'StoreBusyError' || name.startsWith('SQLITE_BUSY');
 }
 

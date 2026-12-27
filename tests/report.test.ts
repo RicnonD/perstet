@@ -24,8 +24,13 @@ const result: ChaosResult = {
     newVersion: 300,
     passedOver: 40,
     handedOver: 25,
+    purged: 870,
+    kept: 30,
+    interruptedPurges: 35,
+    purgedInsistences: 400,
   },
   kills: 130,
+  purgeKills: 60,
   drainSeconds: 1.25,
   evidence: {
     inputs: Array.from({ length: 900 }, (_, index) => ({ id: `pedido-${index + 1}`, valor: 1 })),
@@ -36,6 +41,7 @@ const result: ChaosResult = {
         status: 'PENDING',
         leaseToken: 1,
         leaseExpiresAt: null,
+        purgedAt: null,
         events: [{ seq: 1, type: 'STEP_STARTED', stepKey: 'cobrar', payload: null, createdAt: 0 }],
       },
     ],
@@ -70,7 +76,7 @@ describe('relatório do caos', () => {
   });
 
   it.each([
-    ['quedas', { kills: 0 }],
+    ['quedas de workers', { kills: 0 }],
     ['execuções concluídas', { stats: { ...result.stats, executions: 0 } }],
     ['passos repetidos', { stats: { ...result.stats, repeatedSteps: 0 } }],
     ['leases perdidos', { stats: { ...result.stats, lostLeases: 0 } }],
@@ -84,6 +90,11 @@ describe('relatório do caos', () => {
     ['execuções da versão nova', { stats: { ...result.stats, newVersion: 0 } }],
     ['execuções deixadas na fila', { stats: { ...result.stats, passedOver: 0 } }],
     ['execuções que passaram por workers de versões diferentes', { stats: { ...result.stats, handedOver: 0 } }],
+    ['execuções limpas', { stats: { ...result.stats, purged: 0 } }],
+    ['execuções inteiras no fim', { stats: { ...result.stats, kept: 0 } }],
+    ['limpezas mortas', { purgeKills: 0 }],
+    ['limpezas mortas no meio de uma transação', { stats: { ...result.stats, interruptedPurges: 0 } }],
+    ['insistências em execuções já limpas', { stats: { ...result.stats, purgedInsistences: 0 } }],
   ])('sem %s, o caos não exercitou o motor e é reprovado', (name, changes) => {
     const idle: ChaosResult = { ...result, ...changes };
 

@@ -36,7 +36,7 @@ export function observe(
 ): Observer {
   // Uma única consulta, para que as respostas sejam do mesmo instante.
   const selectOwner = db.prepare<[string, string], Snapshot>(`
-    SELECT lease_token AS ownerToken, lease_expires_at AS leaseExpiresAt, EXISTS (
+    SELECT lease_token AS ownerToken, lease_expires_at AS leaseExpiresAt, purged_at IS NOT NULL AS purged, EXISTS (
       SELECT 1 FROM events WHERE execution_id = executions.id AND type = 'STEP_COMPLETED' AND step_key = ?
     ) AS alreadyCompleted
     FROM executions WHERE id = ?
@@ -104,9 +104,13 @@ export function observe(
         ...started,
         ...snapshot,
         alreadyCompleted: Boolean(snapshot.alreadyCompleted),
+        purged: Boolean(snapshot.purged),
       });
     },
   };
 }
 
-type Snapshot = Pick<EffectEntry, 'ownerToken' | 'leaseExpiresAt'> & { readonly alreadyCompleted: number };
+type Snapshot = Pick<EffectEntry, 'ownerToken' | 'leaseExpiresAt'> & {
+  readonly alreadyCompleted: number;
+  readonly purged: number;
+};

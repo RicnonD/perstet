@@ -339,8 +339,8 @@ elimina sozinho. Por isso, o sistema externo precisa reconhecer a chave de idemp
 
 O que ainda não foi provado:
 
-- **O teste de caos longo não rodou no macOS.** Ele já rodou no Windows 11, onde o projeto é desenvolvido, e em Linux. No
-  macOS, só rodaram os testes de `npm test`, em Apple silicon. Eles também matam processos reais.
+- **O teste de caos roda por pouco tempo.** Ele já rodou no Windows 11, onde o projeto é desenvolvido, e em Linux e macOS, nos
+  computadores do GitHub Actions, por 60 s a cada mudança. Um defeito raro pode precisar de mais tempo para aparecer.
 - **Queda de energia não é testada.** Para resistir a ela, o banco usa `synchronous = FULL` e, por causa do macOS,
   `fullfsync`. Mas o teste de caos só mata processos.
 - **O teste de caos mostra o que aconteceu em uma rodada.** Ele não prova a ausência de defeitos.
@@ -408,32 +408,39 @@ A única dependência de produção é o `better-sqlite3`. As decisões, com as 
 
 `npm run test:chaos` roda cinco workers em processos próprios, mata um deles a todo momento e trava outros por mais tempo
 que o lease. Cada pedido também passa por duas esperas, e o teste envia sinais antes, durante e depois da hora. No meio do
-caminho, o código é atualizado: parte dos workers passa a conhecer a versão nova, e parte continua só com a antiga. No fim, o
-teste confronta o histórico do banco com um registro externo dos efeitos. Trecho da saída de uma rodada real de 60 s, com a
-semente 2026 e lease de 600 ms:
+caminho, o código é atualizado: parte dos workers passa a conhecer a versão nova, e parte continua só com a antiga.
+
+Enquanto isso, dois processos apagam o histórico do que terminou há mais de 1,5 s. Eles também são mortos, inclusive no meio de
+uma transação, e anotam fora do banco o que vão apagar. No fim, o teste junta essas anotações ao histórico do banco e confronta
+tudo com um registro externo dos efeitos. Trecho da saída de uma rodada real de 60 s, com a semente 2026 e lease de 600 ms:
 
 ```text
-  Execuções concluídas                            1234 de 1234
-  Passos concluídos                               3702
-  Efeitos disparados                              3900
-  Passos com efeito repetido                      189
+  Execuções concluídas                            1297 de 1297
+  Passos concluídos                               3891
+  Efeitos disparados                              4135
+  Passos com efeito repetido                      230
   Workers mortos com SIGKILL                      132
-  Leases vencidos (quedas e travamentos)          240
-  Workers vivos barrados por perder o lease       110
-  Falhas provocadas nos passos                    98
+  Leases vencidos (quedas e travamentos)          231
+  Workers vivos barrados por perder o lease       99
+  Falhas provocadas nos passos                    131
   Efeitos atrasados de quem perdeu o lease        0
-  Execuções suspensas em uma espera               2066
-  Esperas interrompidas por queda ou travamento   115
-  Execuções acordadas por um sinal                392
-  Sinais que chegaram antes da espera             311
-  Esperas encerradas pelo prazo                   377
-  Sinais repetidos, descartados                   287
-  Sinais recusados por atraso                     174
-  Execuções concluídas na versão nova             407
-  Deixadas na fila por quem não conhece a versão  828
-  Passaram por workers de versões diferentes      568
+  Execuções suspensas em uma espera               2184
+  Esperas interrompidas por queda ou travamento   95
+  Execuções acordadas por um sinal                452
+  Sinais que chegaram antes da espera             321
+  Esperas encerradas pelo prazo                   388
+  Sinais repetidos, descartados                   300
+  Sinais recusados por atraso                     177
+  Execuções concluídas na versão nova             431
+  Deixadas na fila por quem não conhece a versão  802
+  Passaram por workers de versões diferentes      597
+  Execuções com o histórico apagado               1279
+  Execuções ainda inteiras no fim                 18
+  Limpezas mortas com SIGKILL                     95
+  Limpezas mortas no meio de uma transação        63
+  Insistências em execuções já limpas             409
   Avisos de banco ocupado                         0
-  Tempo para esvaziar a fila no fim               1.6 s
+  Tempo para esvaziar a fila no fim               2.2 s
 
 Garantias
   ok      Passo concluído nunca roda de novo
@@ -448,6 +455,9 @@ Garantias
   ok      Nenhum worker pega uma versão que não conhece
   ok      Toda execução roda só na versão em que nasceu
   ok      Toda execução termina com o resultado certo
+  ok      Limpeza só alcança quem terminou há mais tempo que o prazo
+  ok      Limpeza apaga o histórico inteiro ou nada
+  ok      Execução terminada ou limpa não roda de novo, e o ID continua ocupado
   ok      Banco íntegro (integrity_check)
   ok      Nenhuma falha além das provocadas
 
@@ -466,7 +476,7 @@ npm run test:chaos
 ```
 
 `npm test` inclui testes que matam um processo em 20 pontos exatos, inclusive no meio de uma transação.
-A cada Pull Request, o GitHub Actions roda os testes e a checagem de tipos em Linux e macOS, e 60 s do teste de caos em Linux.
+A cada Pull Request, o GitHub Actions roda os testes, a checagem de tipos e 60 s do teste de caos em Linux e macOS.
 
 ## Licença
 

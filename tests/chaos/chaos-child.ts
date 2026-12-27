@@ -1,9 +1,8 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { openDatabase } from '../../src/store/database.js';
-import { createSqliteStore } from '../../src/store/sqlite-store.js';
 import { createWorker } from '../../src/worker/worker.js';
 import { Journal } from './evidence.js';
 import { observe } from './observe.js';
+import { openStore } from './open-store.js';
 import { createPedido, type StepCall, type Version, type WaitCall } from './pedido.js';
 import { runAsChild } from './processes.js';
 import { createRandom } from './random.js';
@@ -35,13 +34,13 @@ class InjectedError extends Error {
 runAsChild(async (config: ChaosChildConfig) => {
   const { leaseMs, maxPauseMs, stallRate, failureRate } = config;
   const random = createRandom(config.seed);
-  const db = openDatabase(config.databasePath);
   const journal = new Journal(config.journalPath);
+  const { db, store } = openStore(config.databasePath, journal);
   // Volta logo depois de o lease vencer, enquanto o novo dono ainda trabalha: é quando ele mais poderia atrapalhar.
   const maybeStall = () => {
     if (random.chance(stallRate)) freeze(random.between(leaseMs, 1.5 * leaseMs));
   };
-  const observer = observe(db, createSqliteStore(db), journal, (moment, write) => {
+  const observer = observe(db, store, journal, (moment, write) => {
     if (moment !== 'before' || !write.startsWith('settleWait')) return;
     // Alarga a janela entre gravar a espera e suspender, para que quedas e sinais caiam dentro dela.
     freeze(random.between(0, maxPauseMs / 2));
