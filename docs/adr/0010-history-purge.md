@@ -143,6 +143,10 @@ continua a mesma: pare os workers da biblioteca anterior antes de abrir o banco 
   (`tests/migrations.test.ts`).
 - **Processos reais:** a limpeza morta com `SIGKILL` em cinco pontos (`tests/crash-purge.test.ts`) e o comando `purge` rodando
   com três workers ocupados (`tests/cli-process.test.ts`).
+- **Caos:** duas limpezas rodam durante a rodada inteira e também são mortas, inclusive no meio de uma transação. Cada uma anota
+  fora do banco o que vai apagar, e o verificador do [ADR 0006](0006-crash-and-chaos-testing.md) confere as execuções limpas com
+  as mesmas regras das outras. Ele ganhou três: a limpeza só alcança quem terminou há mais tempo que o prazo, apaga o histórico
+  inteiro ou nada, e uma execução terminada ou limpa não roda de novo. A rodada também é reprovada se não passar por esses casos.
 
 ## Alternativas descartadas
 

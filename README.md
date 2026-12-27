@@ -373,8 +373,8 @@ window that no engine can close on its own. That is why the external system has 
 
 What has not been proven yet:
 
-- **The long chaos test has not run on macOS.** It has run on Windows 11, where the project is developed, and on Linux. On
-  macOS, only the tests in `npm test` have run, on Apple silicon. They also kill real processes.
+- **The chaos test runs for a short time.** It has run on Windows 11, where the project is developed, and on Linux and macOS, on
+  GitHub Actions machines, for 60 s on each change. A rare defect may need more time to show up.
 - **Power loss is not tested.** To withstand it, the database uses `synchronous = FULL` and, for macOS, `fullfsync`. But the
   chaos test only kills processes.
 - **The chaos test shows what happened in one run.** It does not prove that there are no defects.
@@ -444,26 +444,34 @@ architecture decision records, in Portuguese:
 
 `npm run test:chaos` runs five workers in their own processes, kills one of them every few moments and freezes others for
 longer than the lease. Every order also goes through two waits, and the test sends signals before, during and after the right
-time. Halfway through, the code is updated: some workers learn the new version, and some only know the old one. At the end, the
-test compares the history in the database with an external record of the effects.
+time. Halfway through, the code is updated: some workers learn the new version, and some only know the old one.
+
+Meanwhile, two processes erase the history of whatever finished more than 1.5 s ago. They are killed too, even in the middle of a
+transaction, and they write down what they are about to erase outside the database. At the end, the test joins those notes with
+the history in the database and compares everything with an external record of the effects.
 
 These are some of the counts from a real 60 s run, with seed 2026 and a 600 ms lease:
 
 | What happened | Count |
 |---|---|
-| Executions completed | 1234 of 1234 |
-| Steps completed | 3702 |
-| Steps whose effect was repeated | 189 |
+| Executions completed | 1297 of 1297 |
+| Steps completed | 3891 |
+| Steps whose effect was repeated | 230 |
 | Workers killed with `SIGKILL` | 132 |
-| Leases expired, by crash or freeze | 240 |
-| Live workers blocked after losing their lease | 110 |
-| Waits interrupted by a crash or freeze | 115 |
-| Executions completed on the new version | 407 |
-| Executions that went through workers with different versions | 568 |
+| Leases expired, by crash or freeze | 231 |
+| Live workers blocked after losing their lease | 99 |
+| Waits interrupted by a crash or freeze | 95 |
+| Executions completed on the new version | 431 |
+| Executions that went through workers with different versions | 597 |
+| Executions whose history was erased | 1279 |
+| Cleanups killed with `SIGKILL` | 95 |
+| Cleanups killed in the middle of a transaction | 63 |
+| Calls made to an execution that was already cleaned up | 409 |
 
 In that run, the test found no violation of the rules it checks. Among them: a finished step never runs again, a repeated step
 always uses the same idempotency key, no two attempts overlap, no wait ends early, every accepted signal reaches its workflow
-exactly once, and every execution finishes on the version it started on, with the right result.
+exactly once, every execution finishes on the version it started on, with the right result, and a cleanup erases a whole history
+or nothing.
 
 The report is printed in Portuguese and ends with `Resultado: aprovado` when the run passes. The
 [Portuguese README](README.pt-BR.md#teste-de-caos) shows most of it.
@@ -480,7 +488,7 @@ npm run test:chaos
 ```
 
 `npm test` includes tests that kill a process at 20 exact points, including the middle of a transaction. For every
-pull request, GitHub Actions runs the tests and the type check on Linux and macOS, and 60 s of the chaos test on Linux.
+pull request, GitHub Actions runs the tests, the type check and 60 s of the chaos test on Linux and macOS.
 
 ## License
 
