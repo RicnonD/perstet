@@ -1,12 +1,12 @@
 import type { Evidence } from './evidence.js';
-import { type ChaosOptions, type ChaosResult, LEASE_MS, WORKERS } from './run.js';
+import { type ChaosOptions, type ChaosResult, LEASE_MS, PURGE_OLDER_THAN_MS, PURGERS, WORKERS } from './run.js';
 import { type Rule, RULES } from './verify.js';
 
 /** Quantas violações e quantas execuções afetadas são detalhadas. Um defeito costuma repetir a mesma em centenas. */
 const MAX_DETAILS = 5;
 
 /** O que o caos não chegou a provocar. Sem isso, um teste em que nada aconteceu seria aprovado. */
-export function missingCoverage({ kills, stats }: ChaosResult): string[] {
+export function missingCoverage({ kills, purgeKills, stats }: ChaosResult): string[] {
   const required = {
     'execuções concluídas': stats.executions,
     'quedas de workers': kills,
@@ -22,6 +22,11 @@ export function missingCoverage({ kills, stats }: ChaosResult): string[] {
     'execuções da versão nova': stats.newVersion,
     'execuções deixadas na fila por quem não conhece a versão': stats.passedOver,
     'execuções que passaram por workers de versões diferentes': stats.handedOver,
+    'execuções limpas': stats.purged,
+    'execuções inteiras no fim': stats.kept,
+    'limpezas mortas': purgeKills,
+    'limpezas mortas no meio de uma transação': stats.interruptedPurges,
+    'insistências em execuções já limpas': stats.purgedInsistences,
   };
   return Object.entries(required).flatMap(([name, count]) => (count > 0 ? [] : [`não houve ${name}`]));
 }
@@ -31,7 +36,7 @@ export function isApproved(result: ChaosResult): boolean {
 }
 
 export function formatReport(result: ChaosResult, { seed, seconds }: Pick<ChaosOptions, 'seed' | 'seconds'>): string {
-  const { stats, kills, drainSeconds, evidence, violations } = result;
+  const { stats, kills, purgeKills, drainSeconds, evidence, violations } = result;
   const totals: readonly (readonly [string, string | number])[] = [
     ['Execuções concluídas', `${stats.executions} de ${evidence.inputs.length}`],
     ['Passos concluídos', stats.completedSteps],
@@ -52,6 +57,11 @@ export function formatReport(result: ChaosResult, { seed, seconds }: Pick<ChaosO
     ['Execuções concluídas na versão nova', stats.newVersion],
     ['Deixadas na fila por quem não conhece a versão', stats.passedOver],
     ['Passaram por workers de versões diferentes', stats.handedOver],
+    ['Execuções com o histórico apagado', stats.purged],
+    ['Execuções ainda inteiras no fim', stats.kept],
+    ['Limpezas mortas com SIGKILL', purgeKills],
+    ['Limpezas mortas no meio de uma transação', stats.interruptedPurges],
+    ['Insistências em execuções já limpas', stats.purgedInsistences],
     ['Avisos de banco ocupado', stats.busyWarnings],
     ['Tempo para esvaziar a fila no fim', `${drainSeconds.toFixed(1)} s`],
   ];
@@ -66,6 +76,7 @@ export function formatReport(result: ChaosResult, { seed, seconds }: Pick<ChaosO
   return [
     'Teste de caos',
     `  Semente ${seed}, ${seconds} s, ${WORKERS} workers, lease de ${LEASE_MS} ms`,
+    `  ${PURGERS} limpezas do histórico ao mesmo tempo, com prazo de ${PURGE_OLDER_THAN_MS} ms`,
     `  Para repetir os sorteios: npm run test:chaos ${seed} ${seconds}`,
     '  A ordem entre os processos depende do sistema operacional e muda a cada vez.',
     '',

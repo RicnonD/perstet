@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type {
   AcquiredEntry,
   EffectEntry,
+  ErasingEntry,
   Evidence,
+  InsistenceEntry,
   JournalEntry,
   SignalEntry,
   StoredEvent,
@@ -32,6 +34,7 @@ function effect(stepKey: string, token: number, startedSeq: number, changes: Par
     ownerToken: token,
     leaseExpiresAt: startedSeq * 1_000 + LEASE_MS,
     alreadyCompleted: false,
+    purged: false,
     ...changes,
   };
 }
@@ -51,6 +54,7 @@ const execution: StoredExecution = {
   status: 'COMPLETED',
   leaseToken: 3,
   leaseExpiresAt: null,
+  purgedAt: null,
   events: [
     event(1, 'WORKFLOW_STARTED', null, input),
     event(2, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 1 }),
@@ -82,7 +86,7 @@ const journal: readonly JournalEntry[] = [
   acquired(3),
 ];
 
-const killedWorker = { worker: 1, killed: true, code: null, signal: 'SIGKILL', stderr: '' } as const;
+const killedWorker = { name: 'worker 1', killed: true, crashed: false, code: null, signal: 'SIGKILL', stderr: '' } as const;
 
 const evidence: Evidence = {
   inputs: [input],
@@ -158,6 +162,10 @@ it('aceita uma execução correta e conta o que aconteceu com ela', () => {
       newVersion: 0,
       passedOver: 0,
       handedOver: 0,
+      purged: 0,
+      kept: 1,
+      interruptedPurges: 0,
+      purgedInsistences: 0,
     },
   });
 });
@@ -328,6 +336,11 @@ describe('falsificações que o verificador precisa detectar', () => {
       { ...evidence, exits: [{ ...killedWorker, killed: false }] },
     ],
     [
+      'uma limpeza registra a própria queda, mas sobrevive e sai com erro',
+      'unexpected-failure',
+      { ...evidence, exits: [{ ...killedWorker, name: 'limpeza 1', killed: false, crashed: true, code: 70, signal: null }] },
+    ],
+    [
       'o worker avisa um erro que o teste não provocou',
       'unexpected-failure',
       addToJournal({ type: 'warning', name: 'TypeError', message: 'x is not a function' }),
@@ -437,6 +450,7 @@ describe('esperas e sinais', () => {
     status: 'COMPLETED',
     leaseToken: 3,
     leaseExpiresAt: null,
+    purgedAt: null,
     events: [
       event(1, 'WORKFLOW_STARTED', null, waitingInput),
       event(2, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 1 }),
@@ -636,6 +650,282 @@ describe('esperas e sinais', () => {
 
   it.each(cases)('detecta quando %s', (_name, rule, altered) => {
     expect(brokenRules(altered)).toContain(rule);
+  });
+});
+
+describe('limpeza do histórico', () => {
+  const OLDER_THAN_MS = 1_500;
+  const APPROVAL = 7;
+  const purgedInput = { id: 'p1', valor: 5, esperas: { separacaoMs: 0, prazoMs: 60_000 } };
+  const whole: StoredExecution = {
+    ...execution,
+    leaseToken: 1,
+    events: [
+      event(1, 'WORKFLOW_STARTED', null, purgedInput),
+      event(2, 'ATTEMPT_STARTED', null, { attempt: 1, leaseToken: 1 }),
+      event(3, 'STEP_STARTED', 'reservar'),
+      event(4, 'STEP_COMPLETED', 'reservar', 1),
+      event(5, 'WAIT_STARTED', SLEEP_KEY, { kind: 'sleep', until: 5_000 }),
+      event(6, 'WAIT_COMPLETED', SLEEP_KEY),
+      event(7, 'STEP_STARTED', 'cobrar'),
+      event(8, 'STEP_COMPLETED', 'cobrar', 1),
+      event(9, 'WAIT_STARTED', SIGNAL_KEY, { kind: 'signal', until: 69_000 }),
+      event(10, 'WAIT_COMPLETED', SIGNAL_KEY, { received: true, value: APPROVAL }),
+      event(11, 'STEP_STARTED', 'enviar'),
+      event(12, 'STEP_COMPLETED', 'enviar', 1),
+      event(13, 'WORKFLOW_COMPLETED', null, expectedOutput(purgedInput, APPROVAL)),
+    ],
+  };
+  const FINISHED_AT = 13_000;
+  const PURGED_AT = FINISHED_AT + OLDER_THAN_MS + 1;
+  const approval = { key: SIGNAL_KEY, payload: String(APPROVAL) };
+  const wait = (key: string, moment: WaitEntry['moment'], at: number, result?: WaitEntry['result']): WaitEntry => ({
+    type: 'wait',
+    executionId: 'p1',
+    key,
+    moment,
+    at,
+    ...(result && { result }),
+  });
+  const running: readonly JournalEntry[] = [
+    acquired(1),
+    effect('reservar', 1, 3),
+    wait(SLEEP_KEY, 'before', 5_000),
+    wait(SLEEP_KEY, 'after', 6_000),
+    effect('cobrar', 1, 7),
+    { type: 'signal', executionId: 'p1', ...approval, value: APPROVAL, outcome: 'accepted', sentAt: 8_000, answeredAt: 8_000 },
+    wait(SIGNAL_KEY, 'before', 9_000),
+    wait(SIGNAL_KEY, 'after', 10_000, { received: true, value: APPROVAL }),
+    effect('enviar', 1, 11),
+  ];
+  /** O que uma limpeza anota antes de apagar: cada evento e, depois, o sinal. */
+  const erasing = (purger: number, at = PURGED_AT): ErasingEntry[] => {
+    const entry = { type: 'erasing', purger, olderThanMs: OLDER_THAN_MS, executionId: 'p1', at } as const;
+    return [...whole.events.map((stored) => ({ ...entry, event: stored })), { ...entry, signal: approval }];
+  };
+  const insistence = (
+    call: InsistenceEntry['call'],
+    answer: string,
+    purged: { before: boolean; after: boolean },
+    ran: readonly string[] = [],
+  ): InsistenceEntry => ({
+    type: 'insistence',
+    executionId: 'p1',
+    call,
+    answer,
+    purgedBefore: purged.before,
+    purgedAfter: purged.after,
+    ran,
+  });
+  const BEFORE = { before: false, after: false };
+  const DURING = { before: false, after: true };
+  const AFTER = { before: true, after: true };
+  const RESULT = String(expectedOutput(purgedInput, APPROVAL));
+
+  /** A limpeza 1 morreu com 5 linhas anotadas, e nada saiu do banco. A 2 apagou tudo. */
+  const purged: Evidence = {
+    ...evidence,
+    inputs: [purgedInput],
+    executions: [{ ...whole, purgedAt: PURGED_AT, events: [] }],
+    journal: [...running, ...erasing(1).slice(0, 5), ...erasing(2)],
+  };
+  /** Só a limpeza 1 passou por aqui, e morreu: tudo continua no banco. */
+  const intact: Evidence = {
+    ...purged,
+    executions: [whole],
+    signals: [{ executionId: 'p1', ...approval }],
+    journal: [...running, ...erasing(1).slice(0, 5)],
+  };
+  const add = (from: Evidence, ...entries: JournalEntry[]): Evidence => ({ ...from, journal: [...from.journal, ...entries] });
+  const withRow = (from: Evidence, changes: Partial<StoredExecution>): Evidence => ({
+    ...from,
+    executions: from.executions.map((stored) => ({ ...stored, ...changes })),
+  });
+  /** Troca o que as limpezas anotaram. Sem retorno, a linha some do registro, como se ninguém a tivesse anotado. */
+  const withErasing = (change: (entry: ErasingEntry) => ErasingEntry | undefined, from = purged): Evidence => ({
+    ...from,
+    journal: from.journal.flatMap((entry) => (entry.type === 'erasing' ? (change(entry) ?? []) : entry)),
+  });
+  const withErasedEvent = (seq: number, changes: Partial<StoredEvent>, purger?: number) =>
+    withErasing((entry) =>
+      'event' in entry && entry.event.seq === seq && entry.purger === (purger ?? entry.purger)
+        ? { ...entry, event: { ...entry.event, ...changes } }
+        : entry,
+    );
+
+  it('junta o que as limpezas anotaram e confere a execução limpa como qualquer outra', () => {
+    const verdict = verify(purged);
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ executions: 1, completedSteps: 3, earlySignals: 1, purged: 1, kept: 0 });
+  });
+
+  it('aceita uma execução inteira que uma limpeza morta chegou a anotar', () => {
+    const verdict = verify(intact);
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ executions: 1, completedSteps: 3, purged: 0, kept: 1 });
+  });
+
+  it('aceita as respostas certas a quem insiste, e conta só as dadas por uma execução já limpa', () => {
+    const verdict = verify(
+      add(
+        purged,
+        insistence('runExecution', RESULT, BEFORE),
+        insistence('startExecution', 'ExecutionAlreadyExistsError', BEFORE),
+        insistence('sendSignal', 'duplicate', BEFORE),
+        ...[DURING, AFTER].flatMap((moment) => [
+          insistence('runExecution', 'HistoryPurgedError', moment),
+          insistence('startExecution', 'ExecutionAlreadyExistsError', moment),
+          insistence('sendSignal', 'SignalTooLateError', moment),
+        ]),
+        insistence('runExecution', RESULT, DURING),
+        insistence('sendSignal', 'duplicate', DURING),
+      ),
+    );
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ purgedInsistences: 3, duplicateSignals: 0, lateSignals: 0 });
+  });
+
+  it('em uma execução que nunca recebeu um sinal, a resposta certa é a recusa, e não o repetido', () => {
+    expect(brokenRules(add(evidence, insistence('sendSignal', 'SignalTooLateError', BEFORE)))).toEqual([]);
+    expect(brokenRules(add(evidence, insistence('sendSignal', 'duplicate', BEFORE)))).toEqual(['never-runs-again']);
+  });
+
+  it('aceita que um worker sem o lease dispare o efeito depois da limpeza (ADR 0003)', () => {
+    const late: Evidence = {
+      ...evidence,
+      executions: [{ ...execution, purgedAt: 20_000, events: [] }],
+      journal: [
+        ...journal.map((entry) =>
+          entry.type === 'effect' && entry.startedSeq === 5 ? { ...entry, ownerToken: 3, purged: true } : entry,
+        ),
+        ...execution.events.map((stored) => ({ ...(erasing(1, 20_000)[0] as ErasingEntry), event: stored })),
+      ],
+    };
+
+    expect(verify(late)).toMatchObject({ violations: [], stats: { staleEffects: 1 } });
+  });
+
+  it('conta uma limpeza que se matou no meio da transação, com a saída de cada sistema', () => {
+    const crashed = { ...killedWorker, name: 'limpeza 1', killed: false, crashed: true };
+    const verdict = verify({ ...purged, exits: [killedWorker, crashed, { ...crashed, code: 1, signal: null }] });
+
+    expect(verdict.violations).toEqual([]);
+    expect(verdict.stats).toMatchObject({ interruptedPurges: 2 });
+  });
+
+  const cases: readonly (readonly [string, Rule, Evidence])[] = [
+    [
+      'um evento é apagado sem registro',
+      'gapless-seq',
+      withErasing((entry) => ('event' in entry && entry.event.seq === 8 ? undefined : entry)),
+    ],
+    [
+      'o último evento é apagado sem registro',
+      'final-result',
+      withErasing((entry) => ('event' in entry && entry.event.seq === 13 ? undefined : entry)),
+    ],
+    [
+      'um sinal é apagado sem registro',
+      'signal-delivered',
+      withErasing((entry) => ('signal' in entry ? undefined : entry)),
+    ],
+    ['um histórico inteiro é apagado sem registro', 'purge-whole', withErasing(() => undefined)],
+    [
+      'um passo de uma execução limpa foi concluído sem efeito',
+      'effects-match-history',
+      { ...purged, journal: purged.journal.filter((entry) => !(entry.type === 'effect' && entry.stepKey === 'cobrar')) },
+    ],
+    ['o resultado de uma execução limpa estava errado', 'final-result', withErasedEvent(13, { payload: '1' })],
+    ['duas limpezas anotam a mesma linha de formas diferentes', 'purge-whole', withErasedEvent(4, { payload: '2' }, 1)],
+    [
+      'duas limpezas anotam o mesmo sinal de formas diferentes',
+      'purge-whole',
+      add(purged, { ...(erasing(1).at(-1) as ErasingEntry), signal: { ...approval, payload: '9' } } as ErasingEntry),
+    ],
+    [
+      'o banco e a limpeza têm versões diferentes da mesma linha',
+      'purge-whole',
+      withErasing(
+        (entry) => ('event' in entry && entry.event.seq === 4 ? { ...entry, event: { ...entry.event, payload: '2' } } : entry),
+        intact,
+      ),
+    ],
+    [
+      'cada limpeza apaga uma parte, e nenhuma apaga tudo',
+      'purge-whole',
+      withErasing((entry) => (entry.purger === 2 && 'event' in entry && entry.event.seq <= 5 ? undefined : entry)),
+    ],
+    ['sobram eventos em uma execução limpa', 'purge-whole', withRow(purged, { events: whole.events.slice(8) })],
+    ['sobra um sinal em uma execução limpa', 'purge-whole', { ...purged, signals: intact.signals }],
+    ['o histórico some, e a execução não está marcada', 'purge-whole', withRow(purged, { purgedAt: null })],
+    ['o sinal some, e a execução não está marcada', 'purge-whole', { ...add(intact, ...erasing(1)), signals: [] }],
+    ['a linha da execução some junto com o histórico', 'purge-whole', { ...purged, executions: [] }],
+    ['a marca é posta no instante exato do prazo', 'purge-on-time', withRow(purged, { purgedAt: PURGED_AT - 1 })],
+    [
+      'uma limpeza começa a apagar no instante exato do prazo, mesmo que morra depois',
+      'purge-on-time',
+      { ...intact, journal: [...running, ...erasing(1, PURGED_AT - 1).slice(0, 5)] },
+    ],
+    [
+      'a limpeza alcança uma execução que não terminou',
+      'purge-on-time',
+      { ...withErasedEvent(13, { type: 'ATTEMPT_SUSPENDED', payload: null }), exits: [] },
+    ],
+    [
+      'uma limpeza começa a apagar uma execução que não terminou',
+      'purge-on-time',
+      { ...intact, executions: [{ ...whole, events: whole.events.slice(0, 12) }] },
+    ],
+    [
+      'uma execução limpa volta para a fila',
+      'purge-on-time',
+      withRow(purged, { status: 'PENDING' }),
+    ],
+    [
+      'um evento é gravado depois da limpeza',
+      'never-runs-again',
+      withRow(purged, { events: [{ ...event(1, 'STEP_STARTED', 'reservar'), createdAt: PURGED_AT }] }),
+    ],
+    [
+      'o último dono dispara um efeito depois da limpeza',
+      'never-runs-again',
+      {
+        ...purged,
+        journal: purged.journal.map((entry) =>
+          entry.type === 'effect' && entry.stepKey === 'enviar' ? { ...entry, purged: true } : entry,
+        ),
+      },
+    ],
+    ...(
+      [
+        ['runExecution devolve um resultado errado', 'runExecution', '1', BEFORE],
+        ['runExecution diz que foi limpa uma execução inteira', 'runExecution', 'HistoryPurgedError', BEFORE],
+        ['runExecution devolve o resultado depois da limpeza', 'runExecution', RESULT, AFTER],
+        ['runExecution recomeça uma execução limpa e para na espera', 'runExecution', 'ExecutionSuspendedError', AFTER],
+        ['startExecution aceita um ID já limpo', 'startExecution', 'p1', AFTER],
+        ['startExecution aceita um ID já usado', 'startExecution', 'p1', BEFORE],
+        ['uma execução limpa aceita um sinal', 'sendSignal', 'accepted', AFTER],
+        ['uma execução limpa ainda reconhece um sinal repetido', 'sendSignal', 'duplicate', AFTER],
+        ['uma execução inteira esquece o sinal que aceitou', 'sendSignal', 'SignalTooLateError', BEFORE],
+      ] as const
+    ).map(([name, call, answer, moment]) => [name, 'never-runs-again', add(purged, insistence(call, answer, moment))] as const),
+    [
+      'um passo roda por causa de uma insistência, mesmo com a resposta certa',
+      'never-runs-again',
+      add(purged, insistence('runExecution', 'HistoryPurgedError', AFTER, ['reservar'])),
+    ],
+  ];
+
+  it.each(cases)('detecta quando %s', (_name, rule, altered) => {
+    expect(brokenRules(altered)).toContain(rule);
+  });
+
+  it('a única anomalia de um resto em uma execução limpa é o resto', () => {
+    expect(brokenRules(withRow(purged, { events: whole.events.slice(8) }))).toEqual(['purge-whole']);
+    expect(brokenRules({ ...purged, signals: intact.signals })).toEqual(['purge-whole']);
   });
 });
 

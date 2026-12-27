@@ -1,4 +1,4 @@
-# Roda os testes em Linux e macOS, e o teste de caos em Linux, a cada Pull Request e a cada push na main.
+# Roda os testes e o teste de caos em Linux e macOS, a cada Pull Request e a cada push na main.
 name: CI
 
 on:
@@ -32,6 +32,9 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # No Linux, o caos tem um job próprio. Aqui, divide o computador com os testes: um macOS livre pode demorar.
+      - if: matrix.name == 'macos'
+        run: npm run test:chaos "$GITHUB_RUN_ID" 60
 
   chaos:
     runs-on: ubuntu-latest
